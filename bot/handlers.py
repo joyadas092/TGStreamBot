@@ -67,20 +67,20 @@ from core.tmdb import TMDBClient
 
 logger = logging.getLogger(__name__)
 
-# Short-lived in-memory cache mapping callback token -> (query_text, results_list, expires_at)
-_SEARCH_RESULTS_CACHE: dict[str, tuple[str, list[dict[str, Any]], float]] = {}
+# Short-lived in-memory cache mapping callback token -> (query_text, results_list, owner_user_id, expires_at)
+_SEARCH_RESULTS_CACHE: dict[str, tuple[str, list[dict[str, Any]], int | None, float]] = {}
 _IGNORE_PATTERNS = re.compile(r"^(hi|hii+|hello|hey|ok|okay|thanks?|thx|yo|hmm+|bye|gm|gn|help|yes|no|\W+)$", re.IGNORECASE)
 
 
-def _store_search(query: str, results: list[dict[str, Any]]) -> str:
+def _store_search(query: str, results: list[dict[str, Any]], owner_user_id: int | None = None) -> str:
     now = time.time()
     # Prune stale entries
     if len(_SEARCH_RESULTS_CACHE) > 300:
-        stale = [k for k, (_, _, exp) in _SEARCH_RESULTS_CACHE.items() if now > exp]
+        stale = [k for k, (_, _, _, exp) in _SEARCH_RESULTS_CACHE.items() if now > exp]
         for k in stale:
             _SEARCH_RESULTS_CACHE.pop(k, None)
     token = f"{int(now * 1000) % 10_000_000:x}"
-    _SEARCH_RESULTS_CACHE[token] = (query, results[:8], now + 1800)
+    _SEARCH_RESULTS_CACHE[token] = (query, results[:8], owner_user_id, now + 1800)
     return token
 
 
@@ -398,7 +398,7 @@ async def _handle_search_query(
         return
 
     top = results[0]
-    token = _store_search(clean_query, results)
+    token = _store_search(clean_query, results, owner_user_id=user.id if user else None)
     await _send_movie_card(
         client=client,
         target_msg=message,
@@ -1173,7 +1173,10 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         if not entry:
             await query.answer("Search expired — please search again.", show_alert=True)
             return
-        _, results, _ = entry
+        _, results, owner_user_id, _ = entry
+        if owner_user_id is not None and query.from_user and query.from_user.id != owner_user_id:
+            await query.answer("⛔ Only the user who requested this movie can switch results!", show_alert=True)
+            return
         idx = int(idx_str)
         if idx < 0 or idx >= len(results):
             await query.answer()
