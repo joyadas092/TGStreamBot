@@ -1,0 +1,647 @@
+(() => {
+  "use strict";
+
+  const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  if (tg) {
+    try {
+      tg.ready();
+      tg.expand();
+      if (tg.setHeaderColor) tg.setHeaderColor("#0b0b0f");
+      if (tg.setBackgroundColor) tg.setBackgroundColor("#0b0b0f");
+    } catch (_) {}
+  }
+
+  const state = {
+    config: { brand: "StreamFlix", embed_base_url: "https://vegaplay.im", movie_genres: [], tv_genres: [] },
+    homeData: null,
+    heroItem: null,
+    currentRoute: "home",
+    browseType: "movie",
+    browseGenre: null,
+    browsePage: 1,
+    browseTotalPages: 1,
+    searchType: "all",
+    searchTimer: null,
+    activeModalItem: null,
+    activePlayerItem: null,
+  };
+
+  const LS_MYLIST = "streamflix_mylist_v1";
+  const LS_HISTORY = "streamflix_history_v1";
+
+  const $ = (id) => document.getElementById(id);
+
+  function loadStore(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveStore(key, arr) {
+    try {
+      localStorage.setItem(key, JSON.stringify(arr));
+    } catch (_) {}
+  }
+
+  function isInMyList(mediaType, id) {
+    return loadStore(LS_MYLIST).some((x) => x.media_type === mediaType && String(x.id) === String(id));
+  }
+
+  function toggleMyList(item) {
+    if (!item || !item.id) return false;
+    let list = loadStore(LS_MYLIST);
+    const idx = list.findIndex((x) => x.media_type === item.media_type && String(x.id) === String(item.id));
+    let added = false;
+    if (idx >= 0) {
+      list.splice(idx, 1);
+      toast("Removed from My List");
+    } else {
+      list.unshift({
+        id: item.id,
+        media_type: item.media_type || "movie",
+        title: item.title,
+        year: item.year || "",
+        rating: item.rating || 0,
+        poster: item.poster || item.poster_lg || "",
+      });
+      list = list.slice(0, 100);
+      added = true;
+      toast("Added to My List");
+    }
+    saveStore(LS_MYLIST, list);
+    if (state.currentRoute === "mylist") renderMyList();
+    syncListButtons();
+    return added;
+  }
+
+  function pushHistory(item) {
+    if (!item || !item.id) return;
+    let hist = loadStore(LS_HISTORY);
+    hist = hist.filter((x) => !(x.media_type === item.media_type && String(x.id) === String(item.id)));
+    hist.unshift({
+      id: item.id,
+      media_type: item.media_type || "movie",
+      title: item.title,
+      year: item.year || "",
+      rating: item.rating || 0,
+      poster: item.poster || item.poster_lg || "",
+    });
+    saveStore(LS_HISTORY, hist.slice(0, 20));
+  }
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 2200);
+  }
+
+  async function api(path) {
+    const res = await fetch(path);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function buildMetaHtml(item) {
+    const parts = [];
+    if (item.rating) parts.push(`<span class="meta-rating">★ ${item.rating}</span>`);
+    if (item.year) parts.push(`<span class="meta-pill">${escapeHtml(item.year)}</span>`);
+    if (item.duration) parts.push(`<span class="meta-pill">${escapeHtml(item.duration)}</span>`);
+    if (item.media_type === "tv") parts.push(`<span class="meta-pill">Series</span>`);
+    else parts.push(`<span class="meta-pill">Movie</span>`);
+    (item.genres || []).slice(0, 3).forEach((g) => {
+      const name = typeof g === "string" ? g : g.name;
+      if (name) parts.push(`<span class="meta-pill">${escapeHtml(name)}</span>`);
+    });
+    return parts.join("");
+  }
+
+  function createCard(item) {
+    const el = document.createElement("div");
+    el.className = "card";
+    const poster = item.poster || item.poster_lg || "";
+    const ratingBadge = item.rating ? `<span class="card-badge">★ ${item.rating}</span>` : "";
+    const typeBadge = item.media_type === "tv" ? `<span class="card-type">TV</span>` : "";
+    el.innerHTML = `
+      ${poster ? `<img src="${escapeHtml(poster)}" alt="${escapeHtml(item.title)}" loading="lazy" />` : ""}
+      ${ratingBadge}
+      ${typeBadge}
+      <div class="card-overlay">
+        <div class="card-title">${escapeHtml(item.title)}</div>
+        <div class="card-sub">${escapeHtml(item.year || (item.media_type === "tv" ? "Series" : "Movie"))}</div>
+      </div>
+    `;
+    el.addEventListener("click", () => openDetailModal(item.media_type, item.id));
+    return el;
+  }
+
+  function createCarouselRow(title, items) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `
+      <div class="row-header"><h3 class="row-title">${escapeHtml(title)}</h3></div>
+      <div class="row-wrap">
+        <button class="row-arrow left" aria-label="Scroll left">‹</button>
+        <div class="row-track"></div>
+        <button class="row-arrow right" aria-label="Scroll right">›</button>
+      </div>
+    `;
+    const track = row.querySelector(".row-track");
+    items.forEach((it) => track.appendChild(createCard(it)));
+    row.querySelector(".row-arrow.left").addEventListener("click", () => {
+      track.scrollBy({ left: -track.clientWidth * 0.8, behavior: "smooth" });
+    });
+    row.querySelector(".row-arrow.right").addEventListener("click", () => {
+      track.scrollBy({ left: track.clientWidth * 0.8, behavior: "smooth" });
+    });
+    return row;
+  }
+
+  function syncListButtons() {
+    if (state.heroItem) {
+      const inList = isInMyList(state.heroItem.media_type, state.heroItem.id);
+      $("heroListBtn").textContent = inList ? "✓" : "+";
+      $("heroListBtn").classList.toggle("in-list", inList);
+    }
+    if (state.activeModalItem) {
+      const inList = isInMyList(state.activeModalItem.media_type, state.activeModalItem.id);
+      $("modalListBtn").textContent = inList ? "✓" : "+";
+      $("modalListBtn").classList.toggle("in-list", inList);
+    }
+    if (state.activePlayerItem) {
+      const inList = isInMyList(state.activePlayerItem.media_type, state.activePlayerItem.id);
+      $("playerListBtn").textContent = inList ? "✓ In My List" : "+ My List";
+    }
+  }
+
+  function setActiveView(routeName) {
+    state.currentRoute = routeName;
+    document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+    const map = {
+      home: "viewHome",
+      movies: "viewBrowse",
+      series: "viewBrowse",
+      search: "viewSearch",
+      mylist: "viewMyList",
+      player: "viewPlayer",
+    };
+    const target = $(map[routeName] || "viewHome");
+    if (target) target.classList.add("active");
+
+    document.querySelectorAll("[data-route]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.route === routeName);
+    });
+
+    if (tg && tg.BackButton) {
+      if (routeName === "player") {
+        tg.BackButton.show();
+      } else {
+        tg.BackButton.hide();
+      }
+    }
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  function navigate(path, replace = false) {
+    if (replace) {
+      history.replaceState({}, "", path);
+    } else {
+      history.pushState({}, "", path);
+    }
+    handleRoute(path);
+  }
+
+  async function loadHome() {
+    try {
+      const data = state.homeData || (await api("/api/home"));
+      state.homeData = data;
+      const hero = data.hero;
+      state.heroItem = hero;
+      const heroEl = $("hero");
+      heroEl.classList.remove("skeleton-bg");
+
+      if (hero) {
+        const bg = hero.backdrop_orig || hero.backdrop || hero.poster_lg || "";
+        $("heroBackdrop").style.backgroundImage = bg ? `url('${bg}')` : "none";
+        $("heroBadge").textContent = hero.media_type === "tv" ? "FEATURED SERIES" : "FEATURED MOVIE";
+        $("heroTitle").textContent = hero.title;
+        $("heroMeta").innerHTML = buildMetaHtml(hero);
+        $("heroOverview").textContent = hero.overview || "";
+        syncListButtons();
+      }
+
+      const container = $("rowsContainer");
+      container.innerHTML = "";
+
+      const hist = loadStore(LS_HISTORY);
+      if (hist.length > 0) {
+        container.appendChild(createCarouselRow("Continue Watching", hist));
+      }
+
+      (data.rows || []).forEach((r) => {
+        if (r.items && r.items.length) {
+          container.appendChild(createCarouselRow(r.title, r.items));
+        }
+      });
+    } catch (err) {
+      $("heroTitle").textContent = "Unable to load catalog";
+      $("heroOverview").textContent = "Please check your internet connection and reload.";
+    }
+  }
+
+  async function openBrowse(mediaType) {
+    state.browseType = mediaType;
+    state.browsePage = 1;
+    $("browseTitle").textContent = mediaType === "tv" ? "TV Series & Web Shows" : "Movies";
+    const genres = mediaType === "tv" ? state.config.tv_genres : state.config.movie_genres;
+    const chipsEl = $("genreChips");
+    chipsEl.innerHTML = "";
+
+    const defaultGenre = genres[0] ? genres[0].id : 28;
+    if (!state.browseGenre || !genres.some((g) => String(g.id) === String(state.browseGenre))) {
+      state.browseGenre = defaultGenre;
+    }
+
+    genres.forEach((g) => {
+      const btn = document.createElement("button");
+      btn.className = `chip ${String(g.id) === String(state.browseGenre) ? "active" : ""}`;
+      btn.textContent = g.name;
+      btn.addEventListener("click", () => {
+        state.browseGenre = g.id;
+        state.browsePage = 1;
+        chipsEl.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+        btn.classList.add("active");
+        fetchBrowseGrid(false);
+      });
+      chipsEl.appendChild(btn);
+    });
+
+    await fetchBrowseGrid(false);
+  }
+
+  async function fetchBrowseGrid(append = false) {
+    const grid = $("browseGrid");
+    if (!append) grid.innerHTML = "";
+    try {
+      const data = await api(`/api/genre/${state.browseType}/${state.browseGenre}?page=${state.browsePage}`);
+      state.browseTotalPages = data.total_pages || 1;
+      (data.results || []).forEach((it) => grid.appendChild(createCard(it)));
+      $("loadMoreBtn").classList.toggle("hidden", state.browsePage >= state.browseTotalPages);
+    } catch (_) {
+      toast("Failed to load titles");
+    }
+  }
+
+  function renderMyList() {
+    const list = loadStore(LS_MYLIST);
+    const grid = $("myListGrid");
+    grid.innerHTML = "";
+    if (!list.length) {
+      $("myListEmpty").classList.remove("hidden");
+      return;
+    }
+    $("myListEmpty").classList.add("hidden");
+    list.forEach((it) => grid.appendChild(createCard(it)));
+  }
+
+  async function performSearch(query) {
+    const grid = $("searchGrid");
+    const status = $("searchStatus");
+    const clean = query.trim();
+    if (!clean) {
+      grid.innerHTML = "";
+      status.textContent = "Type a movie or web series name to search.";
+      return;
+    }
+    status.textContent = `Searching for "${clean}"...`;
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(clean)}&type=${state.searchType}`);
+      const results = data.results || [];
+      grid.innerHTML = "";
+      if (!results.length) {
+        status.textContent = `No results found for "${clean}".`;
+        return;
+      }
+      status.textContent = `Found ${data.total_results || results.length} results for "${clean}"`;
+      results.forEach((it) => grid.appendChild(createCard(it)));
+    } catch (_) {
+      status.textContent = "Search failed. Please try again.";
+    }
+  }
+
+  async function openDetailModal(mediaType, id) {
+    const modal = $("detailModal");
+    modal.classList.remove("hidden");
+    $("modalTitle").textContent = "Loading...";
+    $("modalOverview").textContent = "";
+    $("modalMeta").innerHTML = "";
+    $("modalCast").innerHTML = "";
+    $("modalTagline").textContent = "";
+    $("modalSimilarWrap").classList.add("hidden");
+    $("modalHeroImg").src = "";
+
+    try {
+      const d = await api(`/api/details/${mediaType}/${id}`);
+      state.activeModalItem = d;
+      $("modalHeroImg").src = d.backdrop || d.poster_lg || d.poster || "";
+      $("modalTitle").textContent = d.title;
+      $("modalMeta").innerHTML = buildMetaHtml(d);
+      $("modalTagline").textContent = d.tagline || "";
+      $("modalOverview").textContent = d.overview || "No description available.";
+      $("modalTrailerBtn").classList.toggle("hidden", !d.trailer_key);
+
+      const castEl = $("modalCast");
+      castEl.innerHTML = "";
+      (d.cast || []).slice(0, 8).forEach((c) => {
+        const chip = document.createElement("div");
+        chip.className = "cast-chip";
+        chip.innerHTML = `${c.photo ? `<img src="${escapeHtml(c.photo)}" alt="" />` : ""}<span>${escapeHtml(c.name)}</span>`;
+        castEl.appendChild(chip);
+      });
+
+      const sim = d.similar || [];
+      if (sim.length) {
+        $("modalSimilarWrap").classList.remove("hidden");
+        const sg = $("modalSimilarGrid");
+        sg.innerHTML = "";
+        sim.slice(0, 12).forEach((s) => sg.appendChild(createCard(s)));
+      }
+      syncListButtons();
+    } catch (_) {
+      $("modalTitle").textContent = "Failed to load details";
+    }
+  }
+
+  function closeDetailModal() {
+    $("detailModal").classList.add("hidden");
+  }
+
+  function openTrailer(key) {
+    if (!key) return toast("Trailer unavailable");
+    $("trailerFrameWrap").innerHTML = `
+      <iframe
+        src="https://www.youtube.com/embed/${encodeURIComponent(key)}?autoplay=1&rel=0"
+        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+        allowfullscreen
+      ></iframe>
+    `;
+    $("trailerModal").classList.remove("hidden");
+  }
+
+  function closeTrailer() {
+    $("trailerModal").classList.add("hidden");
+    $("trailerFrameWrap").innerHTML = "";
+  }
+
+  function renderVegaplayEmbed(imdbId) {
+    const base = (state.config.embed_base_url || "https://vegaplay.im").replace(/\/+$/, "");
+    const src = `${base}/${encodeURIComponent(imdbId)}`;
+    return `<iframe src="${src}" width="560" height="315" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0" allowfullscreen allow="autoplay; encrypted-media; fullscreen; picture-in-picture; clipboard-write" referrerpolicy="origin-when-cross-origin" loading="lazy"></iframe>`;
+  }
+
+  async function openPlayer(mediaType, id) {
+    closeDetailModal();
+    setActiveView("player");
+    $("playerTitle").textContent = "Loading...";
+    $("playerMeta").innerHTML = "";
+    $("playerOverview").textContent = "";
+    $("playerCast").innerHTML = "";
+    $("playerImdbPill").classList.add("hidden");
+    $("seasonsSection").classList.add("hidden");
+    $("playerSimilarSection").classList.add("hidden");
+    $("playerFrameContainer").classList.remove("hidden");
+    $("playerFrameContainer").innerHTML = "";
+    $("playerError").classList.add("hidden");
+
+    try {
+      const d = await api(`/api/details/${mediaType}/${id}`);
+      state.activePlayerItem = d;
+      document.title = `${d.title} — ${state.config.brand}`;
+      pushHistory(d);
+
+      $("playerTitle").textContent = d.title;
+      $("playerMeta").innerHTML = buildMetaHtml(d);
+      $("playerOverview").textContent = d.overview || "";
+      $("playerTrailerBtn").classList.toggle("hidden", !d.trailer_key);
+      $("playerErrTrailerBtn").classList.toggle("hidden", !d.trailer_key);
+
+      if (d.imdb_id) {
+        $("playerImdbPill").textContent = `IMDb ${d.imdb_id}`;
+        $("playerImdbPill").classList.remove("hidden");
+        $("playerFrameContainer").innerHTML = renderVegaplayEmbed(d.imdb_id);
+      } else {
+        $("playerFrameContainer").classList.add("hidden");
+        $("playerError").classList.remove("hidden");
+      }
+
+      const castEl = $("playerCast");
+      castEl.innerHTML = "";
+      (d.cast || []).slice(0, 10).forEach((c) => {
+        const chip = document.createElement("div");
+        chip.className = "cast-chip";
+        chip.innerHTML = `${c.photo ? `<img src="${escapeHtml(c.photo)}" alt="" />` : ""}<span>${escapeHtml(c.name)}</span>`;
+        castEl.appendChild(chip);
+      });
+
+      if (d.media_type === "tv" && d.seasons && d.seasons.length) {
+        $("seasonsSection").classList.remove("hidden");
+        const sel = $("seasonSelect");
+        sel.innerHTML = "";
+        d.seasons.forEach((s) => {
+          const opt = document.createElement("option");
+          opt.value = s.season_number;
+          opt.textContent = `${s.name} (${s.episode_count} eps)`;
+          sel.appendChild(opt);
+        });
+        sel.onchange = () => loadEpisodes(d.id, sel.value);
+        loadEpisodes(d.id, d.seasons[0].season_number);
+      }
+
+      const sim = d.similar || [];
+      if (sim.length) {
+        $("playerSimilarSection").classList.remove("hidden");
+        const sg = $("playerSimilarGrid");
+        sg.innerHTML = "";
+        sim.slice(0, 12).forEach((s) => sg.appendChild(createCard(s)));
+      }
+      syncListButtons();
+    } catch (_) {
+      $("playerTitle").textContent = "Title not found";
+      $("playerFrameContainer").classList.add("hidden");
+      $("playerError").classList.remove("hidden");
+      $("playerErrorMsg").textContent = "Could not load this title from TMDB.";
+    }
+  }
+
+  async function loadEpisodes(tmdbId, seasonNum) {
+    const list = $("episodesList");
+    list.innerHTML = "";
+    try {
+      const data = await api(`/api/tv/${tmdbId}/season/${seasonNum}`);
+      (data.episodes || []).forEach((ep) => {
+        const card = document.createElement("div");
+        card.className = "episode-card";
+        card.innerHTML = `
+          ${ep.still ? `<img src="${escapeHtml(ep.still)}" alt="" loading="lazy" />` : `<div style="width:112px;height:64px;background:#1d1d2a;border-radius:6px;flex-shrink:0"></div>`}
+          <div class="episode-info">
+            <h4>E${ep.episode_number}. ${escapeHtml(ep.name)}</h4>
+            <p>${escapeHtml(ep.overview || "No synopsis available.")}</p>
+          </div>
+        `;
+        list.appendChild(card);
+      });
+    } catch (_) {}
+  }
+
+  function handleRoute(pathname) {
+    const clean = (pathname || "/").split("?")[0];
+    const watchMatch = clean.match(/^\/watch\/(movie|tv)\/(\d+)$/i);
+    if (watchMatch) {
+      openPlayer(watchMatch[1].toLowerCase(), watchMatch[2]);
+      return;
+    }
+    // Clear iframe when leaving player
+    $("playerFrameContainer").innerHTML = "";
+    document.title = `${state.config.brand} — Watch Movies & Series`;
+
+    if (clean === "/movies") {
+      setActiveView("movies");
+      openBrowse("movie");
+    } else if (clean === "/series") {
+      setActiveView("series");
+      openBrowse("tv");
+    } else if (clean === "/search") {
+      setActiveView("search");
+      setTimeout(() => $("searchInput").focus(), 100);
+    } else if (clean === "/mylist") {
+      setActiveView("mylist");
+      renderMyList();
+    } else {
+      setActiveView("home");
+      loadHome();
+    }
+  }
+
+  function bindEvents() {
+    window.addEventListener("scroll", () => {
+      $("navbar").classList.toggle("scrolled", window.scrollY > 36);
+    });
+
+    window.addEventListener("popstate", () => handleRoute(location.pathname));
+
+    if (tg && tg.BackButton) {
+      tg.BackButton.onClick(() => navigate("/"));
+    }
+
+    $("brandLogo").addEventListener("click", (e) => {
+      e.preventDefault();
+      navigate("/");
+    });
+
+    document.querySelectorAll("[data-route]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const r = btn.dataset.route;
+        navigate(r === "home" ? "/" : `/${r}`);
+      });
+    });
+
+    $("openSearchBtn").addEventListener("click", () => navigate("/search"));
+    $("emptyExploreBtn").addEventListener("click", () => navigate("/"));
+
+    $("heroPlayBtn").addEventListener("click", () => {
+      if (state.heroItem) navigate(`/watch/${state.heroItem.media_type}/${state.heroItem.id}`);
+    });
+    $("heroInfoBtn").addEventListener("click", () => {
+      if (state.heroItem) openDetailModal(state.heroItem.media_type, state.heroItem.id);
+    });
+    $("heroListBtn").addEventListener("click", () => toggleMyList(state.heroItem));
+
+    $("loadMoreBtn").addEventListener("click", () => {
+      state.browsePage += 1;
+      fetchBrowseGrid(true);
+    });
+
+    // Search
+    const searchInput = $("searchInput");
+    searchInput.addEventListener("input", () => {
+      const val = searchInput.value;
+      $("clearSearchBtn").classList.toggle("hidden", !val);
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(() => performSearch(val), 320);
+    });
+    $("clearSearchBtn").addEventListener("click", () => {
+      searchInput.value = "";
+      $("clearSearchBtn").classList.add("hidden");
+      performSearch("");
+      searchInput.focus();
+    });
+    $("searchFilterTabs").querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.searchType = chip.dataset.type;
+        $("searchFilterTabs").querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
+        if (searchInput.value.trim()) performSearch(searchInput.value);
+      });
+    });
+
+    // Modals
+    $("modalBackdrop").addEventListener("click", closeDetailModal);
+    $("modalCloseBtn").addEventListener("click", closeDetailModal);
+    $("modalPlayBtn").addEventListener("click", () => {
+      if (state.activeModalItem) navigate(`/watch/${state.activeModalItem.media_type}/${state.activeModalItem.id}`);
+    });
+    $("modalTrailerBtn").addEventListener("click", () => {
+      if (state.activeModalItem) openTrailer(state.activeModalItem.trailer_key);
+    });
+    $("modalListBtn").addEventListener("click", () => toggleMyList(state.activeModalItem));
+
+    $("trailerBackdrop").addEventListener("click", closeTrailer);
+    $("trailerCloseBtn").addEventListener("click", closeTrailer);
+
+    // Player controls
+    $("playerBackBtn").addEventListener("click", () => {
+      if (history.length > 1) history.back();
+      else navigate("/");
+    });
+    $("playerTrailerBtn").addEventListener("click", () => {
+      if (state.activePlayerItem) openTrailer(state.activePlayerItem.trailer_key);
+    });
+    $("playerErrTrailerBtn").addEventListener("click", () => {
+      if (state.activePlayerItem) openTrailer(state.activePlayerItem.trailer_key);
+    });
+    $("playerListBtn").addEventListener("click", () => toggleMyList(state.activePlayerItem));
+    $("playerShareBtn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(location.href);
+        toast("Stream link copied!");
+      } catch (_) {
+        toast("Copy URL from address bar");
+      }
+    });
+  }
+
+  async function init() {
+    try {
+      const cfg = await api("/api/config");
+      state.config = cfg;
+      $("brandLogo").textContent = (cfg.brand || "StreamFlix").toUpperCase();
+    } catch (_) {}
+
+    bindEvents();
+    handleRoute(location.pathname);
+  }
+
+  init();
+})();

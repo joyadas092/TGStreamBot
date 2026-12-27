@@ -1,0 +1,7 @@
+Kurigram==2.2.24
+tgcrypto
+aiohttp>=3.9.0
+motor>=3.3.0
+pymongo[srv]>=4.6.0
+python-dotenv>=1.0.0
+dnspython
