@@ -46,7 +46,7 @@ from core.ads_config import (
     update_monetag_config,
 )
 from core.database import Database
-from core.embed_monitor import check_embed_url, get_suggested_url, reset_monitor_state
+from core.embed_monitor import check_embed_available, check_embed_url, get_suggested_url, reset_monitor_state
 from core.force_sub import (
     build_force_sub_keyboard,
     force_sub_text,
@@ -116,7 +116,12 @@ def _format_votes(count: int) -> str:
     return str(count)
 
 
-def _format_movie_caption(details: dict[str, Any], brand_name: str, embed_available: bool) -> str:
+def _format_movie_caption(
+    details: dict[str, Any],
+    brand_name: str,
+    embed_available: bool,
+    is_private: bool = True,
+) -> str:
     title = html.escape(str(details.get("title") or "Untitled"))
     year = details.get("year") or ""
     media_type = "TV Series" if details.get("media_type") == "tv" else "Movie"
@@ -152,13 +157,13 @@ def _format_movie_caption(details: dict[str, Any], brand_name: str, embed_availa
     if details.get("imdb_id"):
         lines.append(f"🔖 <b>IMDb:</b> <code>{html.escape(str(details['imdb_id']))}</code>")
 
-    if overview:
+    if is_private and overview:
         lines.append(f"\n<i>{overview}</i>")
 
     if embed_available:
         lines.append(f"\n▶️ <i>Tap below to stream in {html.escape(brand_name)}!</i>")
     else:
-        lines.append("\n⚠️ <i>IMDb ID not listed on TMDB — player may not be available yet.</i>")
+        lines.append("\n⚠️ <i>Stream not available on server yet — check Rating, Reviews &amp; Trailer!</i>")
 
     return "\n".join(lines)
 
@@ -171,6 +176,7 @@ def _build_movie_keyboard(
     search_token: str | None = None,
     other_results: list[dict[str, Any]] | None = None,
     selected_idx: int = 0,
+    embed_available: bool = True,
 ) -> InlineKeyboardMarkup:
     m_type = details.get("media_type", "movie")
     tmdb_id = details.get("id")
@@ -178,29 +184,30 @@ def _build_movie_keyboard(
 
     rows: list[list[InlineKeyboardButton]] = []
 
-    if is_private:
-        # In PM: direct Watch Now Web App button
-        if config.is_https_webapp or watch_url.startswith("http"):
-            watch_btn = _make_watch_button(
-                config,
-                label="▶️ Watch Now",
-                url=watch_url,
-                is_private=True,
-                bot_username=bot_username,
-                media_type=m_type,
-                tmdb_id=tmdb_id,
-            )
-            rows.append([watch_btn])
-    else:
-        # In Group: NO direct Watch Now / Browser link — send user to Bot PM where
-        # Force-Sub check + native Stream Web App button will be shown.
-        if bot_username:
-            rows.append([
-                InlineKeyboardButton(
-                    "🎬 Get Stream in Bot PM",
-                    url=f"https://t.me/{bot_username}?start=watch_{m_type}_{tmdb_id}",
+    if embed_available:
+        if is_private:
+            # In PM: direct Watch Now Web App button
+            if config.is_https_webapp or watch_url.startswith("http"):
+                watch_btn = _make_watch_button(
+                    config,
+                    label="▶️ Watch Now",
+                    url=watch_url,
+                    is_private=True,
+                    bot_username=bot_username,
+                    media_type=m_type,
+                    tmdb_id=tmdb_id,
                 )
-            ])
+                rows.append([watch_btn])
+        else:
+            # In Group: NO direct Watch Now / Browser link — send user to Bot PM where
+            # Force-Sub check + native Stream Web App button will be shown.
+            if bot_username:
+                rows.append([
+                    InlineKeyboardButton(
+                        "🎬 Get Stream in Bot PM",
+                        url=f"https://t.me/{bot_username}?start=watch_{m_type}_{tmdb_id}",
+                    )
+                ])
 
     review_btn = InlineKeyboardButton("📝 Reviews", callback_data=f"rev:{m_type}:{tmdb_id}")
     if is_private:
@@ -230,13 +237,9 @@ def _build_movie_keyboard(
                 ),
             ])
     else:
+        # In Group: NO Reviews button, only Trailer (if available)
         if details.get("trailer_url"):
-            rows.append([
-                InlineKeyboardButton("🎞 Trailer", url=details["trailer_url"]),
-                review_btn,
-            ])
-        else:
-            rows.append([review_btn])
+            rows.append([InlineKeyboardButton("🎞 Trailer", url=details["trailer_url"])])
 
     # Other matching results selector (shows language code so same-name movies like Leo [TA] vs Leo [EN] are clear)
     if search_token and other_results and len(other_results) > 1:
@@ -290,7 +293,18 @@ async def _send_movie_card(
 
     is_private = target_msg.chat.type == ChatType.PRIVATE
     bot_username = getattr(client, "me", None).username if getattr(client, "me", None) else None
-    caption = _format_movie_caption(details, config.app_brand_name, bool(details.get("imdb_id")))
+    imdb_id = details.get("imdb_id")
+    if imdb_id:
+        embed_status = await check_embed_available(tmdb.embed_base_url, imdb_id)
+        embed_available = embed_status is not False  # Treat True or None (unknown/timeout) as available
+    else:
+        embed_available = False
+    caption = _format_movie_caption(
+        details,
+        config.app_brand_name,
+        embed_available,
+        is_private=is_private,
+    )
     keyboard = _build_movie_keyboard(
         config=config,
         details=details,
@@ -299,6 +313,7 @@ async def _send_movie_card(
         search_token=search_token,
         other_results=other_results,
         selected_idx=selected_idx,
+        embed_available=embed_available,
     )
 
     poster = details.get("backdrop") or details.get("poster_lg") or details.get("poster")

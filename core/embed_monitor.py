@@ -30,12 +30,60 @@ logger = logging.getLogger(__name__)
 
 # Short token -> suggested new base URL (for 1-tap Telegram callback buttons)
 _SUGGESTED_URL_CACHE: dict[str, str] = {}
+# (base_url, imdb_id) -> (available: bool | None, expires_at: float)
+_AVAILABILITY_CACHE: dict[tuple[str, str], tuple[bool | None, float]] = {}
 
 _last_status_key: str | None = None
 
 
 def get_suggested_url(token: str) -> str | None:
     return _SUGGESTED_URL_CACHE.get(token)
+
+
+async def check_embed_available(base_url: str, imdb_id: str | None) -> bool | None:
+    """Return True if playable (2xx/3xx), False if definitely missing (404/410),
+    or None if unknown/timeout/blocked. Cached in memory to avoid extra load.
+    """
+    import time
+
+    clean_id = (imdb_id or "").strip()
+    if not clean_id or not clean_id.startswith("tt"):
+        return False
+    clean_base = base_url.rstrip("/")
+    key = (clean_base, clean_id)
+    now = time.time()
+    cached = _AVAILABILITY_CACHE.get(key)
+    if cached and now < cached[1]:
+        return cached[0]
+
+    url = f"{clean_base}/{clean_id}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    result: bool | None = None
+    try:
+        async with create_http_session(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get(url, headers=headers, allow_redirects=True) as resp:
+                if 200 <= resp.status < 400:
+                    result = True
+                elif resp.status in (404, 410):
+                    result = False
+                else:
+                    result = None
+    except Exception:
+        result = None
+
+    # Cache 404 for 30m (so newly uploaded titles appear quickly), 200 for 2h, unknown for 2m
+    ttl = 7200 if result is True else (1800 if result is False else 120)
+    if len(_AVAILABILITY_CACHE) > 2000:
+        stale = [k for k, (_, exp) in _AVAILABILITY_CACHE.items() if now >= exp]
+        for k in stale:
+            _AVAILABILITY_CACHE.pop(k, None)
+    _AVAILABILITY_CACHE[key] = (result, now + ttl)
+    return result
 
 
 def reset_monitor_state() -> None:

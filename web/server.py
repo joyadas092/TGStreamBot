@@ -10,6 +10,7 @@ from aiohttp import web
 from config import Config
 from core.ads_config import get_monetag_config
 from core.database import Database
+from core.embed_monitor import check_embed_available
 from core.force_sub import _bot_api_check_member, _chat_ref_for, get_fsub_config, get_targets
 from core.premium import get_payment_config
 from core.tmdb import MOVIE_GENRES, TV_GENRES, TMDBClient
@@ -180,6 +181,13 @@ def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None)
         await db.clear_watch_history(int(raw_uid))
         return web.json_response({"ok": True})
 
+    async def handle_embed_status(request: web.Request) -> web.Response:
+        imdb_id = request.match_info.get("imdb_id", "").strip()
+        if not imdb_id.startswith("tt"):
+            return web.json_response({"available": False})
+        avail = await check_embed_available(tmdb.embed_base_url, imdb_id)
+        return web.json_response({"available": avail, "imdb_id": imdb_id})
+
     async def handle_index(_: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
 
@@ -192,6 +200,7 @@ def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None)
     app.router.add_get("/api/tv/{tmdb_id}/season/{season_number}", handle_season)
     app.router.add_get("/api/genre/{media_type}/{genre_id}", handle_genre)
     app.router.add_get("/api/imdb/{imdb_id}", handle_imdb)
+    app.router.add_get("/api/embed-status/{imdb_id}", handle_embed_status)
     app.router.add_get("/api/fsub-check", handle_fsub_check)
     app.router.add_get("/api/profile", handle_profile_get)
     app.router.add_post("/api/history", handle_history_post)

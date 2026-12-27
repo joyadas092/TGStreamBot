@@ -667,7 +667,19 @@
       if (d.imdb_id) {
         $("playerImdbPill").textContent = `IMDb ${d.imdb_id}`;
         $("playerImdbPill").classList.remove("hidden");
-        $("playerFrameContainer").innerHTML = renderVegaplayEmbed(d.imdb_id);
+        // Verify stream exists on embed server before showing dead iframe
+        let available = true;
+        try {
+          const st = await api(`/api/embed-status/${encodeURIComponent(d.imdb_id)}`);
+          if (st && st.available === false) available = false;
+        } catch (_) {}
+        if (available) {
+          $("playerFrameContainer").innerHTML = renderVegaplayEmbed(d.imdb_id);
+        } else {
+          $("playerFrameContainer").classList.add("hidden");
+          $("playerError").classList.remove("hidden");
+          $("playerErrorMsg").textContent = "This movie/series is not available on the stream server yet. You can watch the trailer below!";
+        }
       } else {
         $("playerFrameContainer").classList.add("hidden");
         $("playerError").classList.remove("hidden");
