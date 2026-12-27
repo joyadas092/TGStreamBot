@@ -56,6 +56,15 @@
     return 0; // "every"
   }
 
+  function isRewardedUnlockActive() {
+    const m = state.config.monetag;
+    if (!m || !m.rewarded_enabled) return false;
+    const winMs = rewardedWindowMs(m.rewarded_mode || "every");
+    if (winMs <= 0) return false;
+    const lastTs = Number(localStorage.getItem(LS_REWARDED_TS) || "0");
+    return lastTs > 0 && Date.now() - lastTs <= winMs;
+  }
+
   function shouldShowRewardedAd() {
     if (isUserPremium()) return false;
     const m = state.config.monetag;
@@ -65,13 +74,22 @@
     const winMs = rewardedWindowMs(m.rewarded_mode || "every");
     if (winMs <= 0) return true;
     const lastTs = Number(localStorage.getItem(LS_REWARDED_TS) || "0");
-    return Date.now() - lastTs > winMs;
+    return !lastTs || Date.now() - lastTs > winMs;
   }
 
   function initInAppInterstitial() {
-    if (inAppInitialized || isUserPremium()) return;
+    // NEVER arm In-App interstitial if:
+    // - already initialized
+    // - user is Premium
+    // - user has unlocked a 6h/12h/24h ad-free window via Rewarded Interstitial
+    // - user is currently on the player screen or ad gate modal
+    if (inAppInitialized || isUserPremium() || isRewardedUnlockActive()) return;
+    if (state.currentRoute === "player") return;
     const m = state.config.monetag;
     if (!m || !m.enabled || !m.inapp_enabled) return;
+    // Prevent double-ads when Rewarded Interstitial is also enabled:
+    // if user hasn't unlocked yet, wait rather than stacking In-App on top of Play Now!
+    if (m.rewarded_enabled) return;
     const sdk = getMonetagSdkFunc();
     if (!sdk) return;
     try {
@@ -827,26 +845,73 @@
       if (history.length > 1) history.back();
       else navigate("/");
     });
-    $("playerFullscreenBtn").addEventListener("click", () => {
+    const setPseudoFs = (active) => {
+      const container = $("playerFrameContainer");
+      const exitBtn = $("exitPseudoFsBtn");
+      const btn = $("playerFullscreenBtn");
+      if (!container) return;
+      container.classList.toggle("pseudo-fullscreen", active);
+      document.body.classList.toggle("fs-locked", active);
+      if (exitBtn) exitBtn.classList.toggle("hidden", !active);
+      if (btn) btn.textContent = active ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+      if (tg) {
+        try {
+          if (active && typeof tg.requestFullscreen === "function") tg.requestFullscreen();
+          else if (!active && typeof tg.exitFullscreen === "function") tg.exitFullscreen();
+        } catch (_) {}
+      }
+    };
+
+    const toggleFullscreen = async () => {
       const container = $("playerFrameContainer");
       if (!container) return;
       const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
-      if (fsEl) {
-        if (document.exitFullscreen) document.exitFullscreen();
-        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-        else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
-      } else {
-        if (container.requestFullscreen) container.requestFullscreen();
-        else if (container.webkitRequestFullscreen) container.webkitRequestFullscreen();
-        else if (container.mozRequestFullScreen) container.mozRequestFullScreen();
-        else toast("Use player fullscreen icon");
+      const isPseudo = container.classList.contains("pseudo-fullscreen");
+
+      if (fsEl || isPseudo) {
+        if (fsEl) {
+          try {
+            if (document.exitFullscreen) await document.exitFullscreen();
+            else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+            else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
+          } catch (_) {}
+        }
+        setPseudoFs(false);
+        return;
+      }
+
+      // Try native browser Fullscreen API first; fallback to true 100vw x 100vh CSS fullscreen
+      const reqFs = container.requestFullscreen || container.webkitRequestFullscreen || container.mozRequestFullScreen;
+      if (reqFs) {
+        try {
+          await reqFs.call(container);
+          $("playerFullscreenBtn").textContent = "🡼 Exit Fullscreen";
+          return;
+        } catch (_) {
+          // Blocked by Telegram WebView / browser policy -> use CSS fullscreen!
+        }
+      }
+      setPseudoFs(true);
+    };
+
+    $("playerFullscreenBtn").addEventListener("click", toggleFullscreen);
+    $("exitPseudoFsBtn").addEventListener("click", () => toggleFullscreen());
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        const container = $("playerFrameContainer");
+        if (container && container.classList.contains("pseudo-fullscreen")) {
+          setPseudoFs(false);
+        }
       }
     });
 
     document.addEventListener("fullscreenchange", () => {
       const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      const container = $("playerFrameContainer");
+      const isPseudo = container && container.classList.contains("pseudo-fullscreen");
       const btn = $("playerFullscreenBtn");
-      if (btn) btn.textContent = isFs ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+      if (btn) btn.textContent = isFs || isPseudo ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
     });
 
     $("playerTrailerBtn").addEventListener("click", () => {
