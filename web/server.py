@@ -24,7 +24,7 @@ def create_web_app(config: Config, tmdb: TMDBClient) -> web.Application:
     async def handle_config(_: web.Request) -> web.Response:
         return web.json_response({
             "brand": config.app_brand_name,
-            "embed_base_url": config.embed_base_url,
+            "embed_base_url": tmdb.embed_base_url,
             "movie_genres": [{"id": k, "name": v} for k, v in MOVIE_GENRES.items()],
             "tv_genres": [{"id": k, "name": v} for k, v in TV_GENRES.items()],
         })

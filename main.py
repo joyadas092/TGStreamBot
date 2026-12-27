@@ -12,6 +12,7 @@ from pyrogram import Client, idle
 from bot.handlers import register_handlers
 from config import load_config
 from core.database import Database
+from core.embed_monitor import embed_monitor_loop
 from core.tmdb import TMDBClient
 from web.server import create_web_app
 
@@ -32,6 +33,12 @@ async def run() -> None:
     tmdb = TMDBClient(api_key=config.tmdb_api_key, embed_base_url=config.embed_base_url)
 
     await db.connect()
+
+    # Load runtime embed_base_url override from MongoDB (if set via /setembed)
+    saved_embed = await db.get_setting("embed_base_url")
+    if isinstance(saved_embed, str) and saved_embed.strip().startswith(("http://", "https://")):
+        tmdb.embed_base_url = saved_embed.strip().rstrip("/")
+        logger.info("Loaded runtime embed_base_url from DB: %s", tmdb.embed_base_url)
 
     # Start aiohttp Web App Server
     web_app = create_web_app(config, tmdb)
@@ -63,10 +70,17 @@ async def run() -> None:
             config.web_app_url,
         )
 
+    monitor_task = asyncio.create_task(embed_monitor_loop(bot, config, db, tmdb))
+
     try:
         await idle()
     finally:
         logger.info("Shutting down StreamWebBot...")
+        monitor_task.cancel()
+        try:
+            await monitor_task
+        except asyncio.CancelledError:
+            pass
         try:
             await bot.stop()
         except Exception:

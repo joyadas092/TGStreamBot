@@ -69,6 +69,8 @@ class Config:
     app_brand_name: str
     auto_delete_seconds: int
     force_sub_request_ttl_seconds: int
+    embed_check_interval_minutes: int = 30
+    embed_monitor_test_id: str = "tt33044571"
 
     @property
     def is_https_webapp(self) -> bool:
@@ -143,4 +145,6 @@ def load_config() -> Config:
         app_brand_name=app_brand_name,
         auto_delete_seconds=_parse_int(os.getenv("AUTO_DELETE_SECONDS"), 0),
         force_sub_request_ttl_seconds=max(0, int(ttl_hours * 3600)),
+        embed_check_interval_minutes=max(5, _parse_int(os.getenv("EMBED_CHECK_INTERVAL_MINUTES"), 30)),
+        embed_monitor_test_id=(os.getenv("EMBED_MONITOR_TEST_ID", "tt33044571").strip() or "tt33044571"),
     )

@@ -34,6 +34,7 @@ from pyrogram.types import (
 
 from config import Config
 from core.database import Database
+from core.embed_monitor import check_embed_url, get_suggested_url, reset_monitor_state
 from core.force_sub import (
     build_force_sub_keyboard,
     force_sub_text,
@@ -515,9 +516,82 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                 failed += 1
         await status_msg.edit_text(f"✅ Broadcast complete!\n• Sent: {sent}\n• Failed: {failed}")
 
+    @app.on_message(filters.command("embed"))
+    async def cmd_embed(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user or user.id not in config.admins:
+            return
+        status_msg = await message.reply_text("🔍 Checking current embed URL...")
+        res = await check_embed_url(tmdb.embed_base_url, config.embed_monitor_test_id)
+        icon = "✅" if res["state"] == "ok" else ("🚨" if res["state"] == "redirected" else "⚠️")
+        lines = [
+            f"{icon} <b>Embed URL Status</b>\n",
+            f"• <b>Active URL:</b> <code>{html.escape(tmdb.embed_base_url)}</code>",
+            f"• <b>Check:</b> {html.escape(res['message'])}",
+            f"• <b>Monitor Interval:</b> every {config.embed_check_interval_minutes} min",
+        ]
+        if res.get("new_base"):
+            lines.append(f"\n➡️ <b>Redirected To:</b> <code>{html.escape(res['new_base'])}</code>")
+            lines.append(f"Update with: <code>/setembed {html.escape(res['new_base'])}</code>")
+        else:
+            lines.append("\nChange anytime with: <code>/setembed https://new-domain.com</code>")
+        await status_msg.edit_text("\n".join(lines), parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+
+    @app.on_message(filters.command("setembed"))
+    async def cmd_setembed(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user or user.id not in config.admins:
+            return
+        new_url = " ".join(message.command[1:]).strip().rstrip("/") if message.command and len(message.command) > 1 else ""
+        if not new_url.startswith(("http://", "https://")):
+            await message.reply_text(
+                "Usage: <code>/setembed https://new-domain.com</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        old_url = tmdb.embed_base_url
+        tmdb.embed_base_url = new_url
+        tmdb.cache.set("HOME_FEED", None, ttl_seconds=1)
+        await db.set_setting("embed_base_url", new_url)
+        reset_monitor_state()
+        await message.reply_text(
+            "✅ <b>Embed URL Updated Live!</b>\n\n"
+            f"• <b>Old:</b> <code>{html.escape(old_url)}</code>\n"
+            f"• <b>New:</b> <code>{html.escape(new_url)}</code>\n\n"
+            "No redeploy needed — Web App will immediately use the new URL.",
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
     # ------------------------------------------------------------------
     # Callback queries
     # ------------------------------------------------------------------
+    @app.on_callback_query(filters.regex(r"^setembed:"))
+    async def cb_setembed(client: Client, query: CallbackQuery) -> None:
+        user = query.from_user
+        if not user or user.id not in config.admins:
+            await query.answer("Admin only.", show_alert=True)
+            return
+        token = query.data.split(":", 1)[1].strip()
+        new_url = get_suggested_url(token)
+        if not new_url:
+            await query.answer("Alert expired. Use /setembed <url>.", show_alert=True)
+            return
+        old_url = tmdb.embed_base_url
+        tmdb.embed_base_url = new_url.rstrip("/")
+        await db.set_setting("embed_base_url", tmdb.embed_base_url)
+        reset_monitor_state()
+        await query.answer("Embed URL updated!", show_alert=True)
+        try:
+            await query.message.edit_text(
+                "✅ <b>Embed URL Updated Live!</b>\n\n"
+                f"• <b>Old:</b> <code>{html.escape(old_url)}</code>\n"
+                f"• <b>New:</b> <code>{html.escape(tmdb.embed_base_url)}</code>",
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except RPCError:
+            pass
     @app.on_callback_query(filters.regex(r"^fsub_try:"))
     async def cb_fsub_try(client: Client, query: CallbackQuery) -> None:
         user = query.from_user
@@ -589,7 +663,7 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     # ------------------------------------------------------------------
     # Plain text movie search (PM + Groups)
     # ------------------------------------------------------------------
-    @app.on_message(filters.text & ~filters.command(["start", "help", "search", "trending", "stats", "broadcast"]))
+    @app.on_message(filters.text & ~filters.command(["start", "help", "search", "trending", "stats", "broadcast", "embed", "setembed"]))
     async def on_text_search(client: Client, message: Message) -> None:
         if not message.text:
             return

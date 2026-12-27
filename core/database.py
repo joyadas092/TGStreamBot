@@ -22,6 +22,7 @@ class Database:
         self._db: Any = None
         self._users_mem: dict[int, dict[str, Any]] = {}
         self._join_reqs_mem: dict[int, dict[int, float]] = {}
+        self._settings_mem: dict[str, Any] = {}
 
     async def connect(self) -> None:
         if not self._uri:
@@ -143,3 +144,30 @@ class Database:
             await self._db.join_requests.delete_many({"user_id": uid, "chat_id": cid})
         except Exception as exc:
             logger.debug("delete_join_request error: %s", exc)
+
+    async def get_setting(self, key: str, default: Any = None) -> Any:
+        if key in self._settings_mem:
+            return self._settings_mem[key]
+        if self._db is None:
+            return default
+        try:
+            doc = await self._db.settings.find_one({"key": key})
+            if doc and "value" in doc:
+                self._settings_mem[key] = doc["value"]
+                return doc["value"]
+        except Exception as exc:
+            logger.debug("get_setting error: %s", exc)
+        return default
+
+    async def set_setting(self, key: str, value: Any) -> None:
+        self._settings_mem[key] = value
+        if self._db is None:
+            return
+        try:
+            await self._db.settings.update_one(
+                {"key": key},
+                {"$set": {"key": key, "value": value, "updated_at": time.time()}},
+                upsert=True,
+            )
+        except Exception as exc:
+            logger.debug("set_setting error: %s", exc)
