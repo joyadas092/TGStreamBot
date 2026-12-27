@@ -63,13 +63,44 @@ def _chat_ref_for(raw: str) -> str | int | None:
     return f"@{raw}"
 
 
-def get_targets(config: Config) -> list[dict[str, Any]]:
+FSUB_SETTINGS_KEY = "force_sub_config"
+
+
+def default_fsub_config(config: Config) -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "check_admins": bool(config.force_sub_check_admins),
+        "channels": list(config.auth_channels),
+        "invite_urls": list(config.auth_channel_invite_urls),
+    }
+
+
+async def get_fsub_config(db: Database | None, config: Config) -> dict[str, Any]:
+    defaults = default_fsub_config(config)
+    if db is None:
+        return defaults
+    stored = await db.get_setting(FSUB_SETTINGS_KEY)
+    if not isinstance(stored, dict):
+        return defaults
+    return {**defaults, **stored}
+
+
+async def update_fsub_config(db: Database, config: Config, updates: dict[str, Any]) -> dict[str, Any]:
+    current = await get_fsub_config(db, config)
+    current.update(updates)
+    await db.set_setting(FSUB_SETTINGS_KEY, current)
+    return current
+
+
+def get_targets(config: Config, override_channels: list[str] | None = None, override_invites: list[str] | None = None) -> list[dict[str, Any]]:
+    channels = override_channels if override_channels is not None else list(config.auth_channels)
+    invites = override_invites if override_invites is not None else list(config.auth_channel_invite_urls)
     targets: list[dict[str, Any]] = []
-    for idx, raw in enumerate(config.auth_channels):
+    for idx, raw in enumerate(channels):
         raw_str = str(raw).strip()
         if not raw_str:
             continue
-        invite = config.auth_channel_invite_urls[idx] if idx < len(config.auth_channel_invite_urls) else ""
+        invite = str(invites[idx]) if idx < len(invites) else ""
         targets.append({
             "index": idx,
             "raw": raw_str,
@@ -169,9 +200,12 @@ async def is_subscribed(client: Client, user_id: int, target: dict[str, Any], co
 async def get_missing_channels(client: Client, user_id: int, config: Config, db: Database) -> list[dict[str, Any]]:
     if not user_id:
         return []
-    if not config.force_sub_check_admins and int(user_id) in config.admins:
+    fsub = await get_fsub_config(db, config)
+    if not fsub.get("enabled", True):
         return []
-    targets = get_targets(config)
+    if not fsub.get("check_admins", True) and int(user_id) in config.admins:
+        return []
+    targets = get_targets(config, fsub.get("channels"), fsub.get("invite_urls"))
     if not targets:
         return []
 

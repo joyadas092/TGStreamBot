@@ -47,6 +47,8 @@ ISO_LANG_NAMES = {
     "tr": "Turkish",
 }
 
+INDIAN_LANG_CODES = {"hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "gu", "or"}
+
 MOVIE_GENRES = {
     28: "Action",
     12: "Adventure",
@@ -331,12 +333,13 @@ class TMDBClient:
                 r for r in (data.get("results", []) if data else [])
                 if r.get("media_type") in ("movie", "tv")
             ]
-            # Sort smartly by title similarity + popularity
+            # Sort smartly by title similarity + popularity + Indian language boost
             raw_items.sort(
                 key=lambda c: (
                     _title_similarity(clean, c.get("title") or c.get("name") or "") * 100
-                    + min(20.0, float(c.get("popularity") or 0.0) / 10.0)
-                    + (10.0 if c.get("original_language") == "hi" else 0.0)
+                    + min(25.0, float(c.get("popularity") or 0.0) / 8.0)
+                    + (12.0 if c.get("original_language") in INDIAN_LANG_CODES else 0.0)
+                    + (4.0 if "IN" in (c.get("origin_country") or []) else 0.0)
                 ),
                 reverse=True,
             )
@@ -359,6 +362,27 @@ class TMDBClient:
         if not data:
             return None
         return serialize_details(data, m_type, self.embed_base_url)
+
+    async def get_reviews(self, media_type: str, tmdb_id: int | str, limit: int = 3) -> list[dict[str, Any]]:
+        m_type = "tv" if str(media_type).lower() == "tv" else "movie"
+        data = await self._get(f"/{m_type}/{tmdb_id}/reviews", {"page": 1}, ttl=3600)
+        if not data:
+            return []
+        reviews: list[dict[str, Any]] = []
+        for r in (data.get("results") or [])[:limit]:
+            author = r.get("author") or "Viewer"
+            rating = (r.get("author_details") or {}).get("rating")
+            content = (r.get("content") or "").strip()
+            if not content:
+                continue
+            if len(content) > 280:
+                content = content[:277].rstrip() + "..."
+            reviews.append({
+                "author": author,
+                "rating": rating,
+                "content": content,
+            })
+        return reviews
 
     async def get_season_episodes(self, tmdb_id: int | str, season_number: int) -> list[dict[str, Any]]:
         data = await self._get(f"/tv/{tmdb_id}/season/{season_number}", ttl=3600)

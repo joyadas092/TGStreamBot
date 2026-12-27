@@ -8,6 +8,7 @@ import sys
 
 from aiohttp import web
 from pyrogram import Client, idle
+from pyrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 
 from bot.handlers import register_handlers
 from config import load_config
@@ -41,7 +42,7 @@ async def run() -> None:
         logger.info("Loaded runtime embed_base_url from DB: %s", tmdb.embed_base_url)
 
     # Start aiohttp Web App Server
-    web_app = create_web_app(config, tmdb)
+    web_app = create_web_app(config, tmdb, db=db)
     runner = web.AppRunner(web_app)
     await runner.setup()
     site = web.TCPSite(runner, config.host, config.port)
@@ -61,7 +62,36 @@ async def run() -> None:
     await bot.start()
     me = await bot.get_me()
     bot.me = me
+    web_app["bot_username"] = me.username or ""
     logger.info("Telegram Bot started: @%s (%s)", me.username, me.first_name)
+
+    # Register bot commands in Telegram menu (public + admin-only)
+    public_commands = [
+        BotCommand("start", "Start bot & open StreamFlix"),
+        BotCommand("search", "Search movies & web series"),
+        BotCommand("premium", "Go Ad-Free (69 Stars / ₹99)"),
+        BotCommand("help", "How to use this bot"),
+    ]
+    admin_commands = public_commands + [
+        BotCommand("admin", "Open admin control panel"),
+        BotCommand("stats", "Bot & cache statistics"),
+        BotCommand("broadcast", "Reply to message to broadcast"),
+        BotCommand("embed", "Check active embed URL status"),
+        BotCommand("setembed", "Update embed base URL live"),
+        BotCommand("setforce", "Update force-sub channel live"),
+        BotCommand("grantprem", "Grant premium: /grantprem <id> [days]"),
+        BotCommand("revokeprem", "Revoke premium: /revokeprem <id>"),
+    ]
+    try:
+        await bot.set_bot_commands(public_commands, scope=BotCommandScopeDefault())
+        for admin_id in config.admins:
+            try:
+                await bot.set_bot_commands(admin_commands, scope=BotCommandScopeChat(chat_id=int(admin_id)))
+            except Exception as exc:
+                logger.debug("Could not set admin commands for %s: %s", admin_id, exc)
+        logger.info("Registered Telegram bot commands (public: %d, admin: %d)", len(public_commands), len(admin_commands))
+    except Exception as exc:
+        logger.warning("Failed to register bot commands: %s", exc)
 
     if not config.is_https_webapp:
         logger.warning(

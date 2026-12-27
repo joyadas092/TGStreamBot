@@ -23,6 +23,8 @@ class Database:
         self._users_mem: dict[int, dict[str, Any]] = {}
         self._join_reqs_mem: dict[int, dict[int, float]] = {}
         self._settings_mem: dict[str, Any] = {}
+        self._history_mem: dict[int, list[dict[str, Any]]] = {}
+        self._payments_mem: dict[str, dict[str, Any]] = {}
 
     async def connect(self) -> None:
         if not self._uri:
@@ -51,26 +53,118 @@ class Database:
     def is_mongo_connected(self) -> bool:
         return self._db is not None
 
-    async def upsert_user(self, user_id: int, first_name: str = "", username: str | None = None) -> None:
+    async def upsert_user(
+        self,
+        user_id: int,
+        first_name: str = "",
+        username: str | None = None,
+        photo_url: str | None = None,
+    ) -> dict[str, Any]:
         uid = int(user_id)
         now = time.time()
+        existing = self._users_mem.get(uid, {})
         doc = {
             "user_id": uid,
-            "first_name": first_name or "",
-            "username": username or "",
+            "first_name": first_name or existing.get("first_name", ""),
+            "username": username if username is not None else existing.get("username", ""),
             "last_seen": now,
         }
-        self._users_mem[uid] = doc
+        if photo_url:
+            doc["photo_url"] = photo_url
+        merged_mem = {
+            "joined_at": existing.get("joined_at", now),
+            "is_premium": existing.get("is_premium", False),
+            **existing,
+            **doc,
+        }
+        self._users_mem[uid] = merged_mem
         if self._db is None:
-            return
+            return merged_mem
         try:
             await self._db.users.update_one(
                 {"user_id": uid},
-                {"$set": doc, "$setOnInsert": {"joined_at": now}},
+                {
+                    "$set": doc,
+                    "$setOnInsert": {"joined_at": now, "is_premium": False},
+                },
+                upsert=True,
+            )
+            saved = await self._db.users.find_one({"user_id": uid}, {"_id": 0})
+            if saved:
+                self._users_mem[uid] = saved
+                return saved
+        except Exception as exc:
+            logger.debug("upsert_user error: %s", exc)
+        return merged_mem
+
+    async def get_user_profile(self, user_id: int) -> dict[str, Any] | None:
+        uid = int(user_id)
+        if self._db is not None:
+            try:
+                doc = await self._db.users.find_one({"user_id": uid}, {"_id": 0})
+                if doc:
+                    self._users_mem[uid] = doc
+                    return doc
+            except Exception as exc:
+                logger.debug("get_user_profile error: %s", exc)
+        return self._users_mem.get(uid)
+
+    async def add_watch_history(self, user_id: int, item: dict[str, Any]) -> None:
+        uid = int(user_id)
+        now = time.time()
+        entry = {
+            "id": item.get("id"),
+            "media_type": item.get("media_type", "movie"),
+            "title": str(item.get("title") or "Untitled")[:120],
+            "year": str(item.get("year") or ""),
+            "rating": float(item.get("rating") or 0),
+            "poster": item.get("poster") or "",
+            "watched_at": now,
+        }
+        if not entry["id"]:
+            return
+        mem = [
+            x for x in self._history_mem.get(uid, [])
+            if not (x.get("media_type") == entry["media_type"] and str(x.get("id")) == str(entry["id"]))
+        ]
+        mem.insert(0, entry)
+        self._history_mem[uid] = mem[:30]
+
+        if self._db is None:
+            return
+        try:
+            await self._db.watch_history.update_one(
+                {"user_id": uid, "media_type": entry["media_type"], "id": entry["id"]},
+                {"$set": {**entry, "user_id": uid}},
                 upsert=True,
             )
         except Exception as exc:
-            logger.debug("upsert_user error: %s", exc)
+            logger.debug("add_watch_history error: %s", exc)
+
+    async def get_watch_history(self, user_id: int, limit: int = 30) -> list[dict[str, Any]]:
+        uid = int(user_id)
+        if self._db is not None:
+            try:
+                out: list[dict[str, Any]] = []
+                cursor = self._db.watch_history.find({"user_id": uid}, {"_id": 0}).sort("watched_at", -1).limit(limit)
+                async for doc in cursor:
+                    out.append(doc)
+                if out:
+                    self._history_mem[uid] = out
+                return out
+            except Exception as exc:
+                logger.debug("get_watch_history error: %s", exc)
+        return self._history_mem.get(uid, [])[:limit]
+
+    async def clear_watch_history(self, user_id: int) -> None:
+        uid = int(user_id)
+        self._history_mem[uid] = []
+        if self._db is None:
+            return
+        try:
+            await self._db.watch_history.delete_many({"user_id": uid})
+        except Exception as exc:
+            logger.debug("clear_watch_history error: %s", exc)
 
     async def count_users(self) -> int:
         if self._db is None:
@@ -171,3 +265,117 @@ class Database:
             )
         except Exception as exc:
             logger.debug("set_setting error: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Premium & Payments helpers
+    # ------------------------------------------------------------------
+    async def grant_premium(
+        self,
+        user_id: int,
+        days: int = 30,
+        source: str = "payment",
+        payment_id: str = "",
+    ) -> float:
+        uid = int(user_id)
+        now = time.time()
+        profile = await self.get_user_profile(uid)
+        current_until = float((profile or {}).get("premium_until") or 0.0)
+        base = max(now, current_until)
+        new_until = base + (int(days) * 86400)
+        updates = {
+            "is_premium": True,
+            "premium_until": new_until,
+            "premium_source": source,
+            "premium_last_payment_id": payment_id,
+            "last_seen": now,
+        }
+        existing = self._users_mem.get(uid, {"user_id": uid})
+        existing.update(updates)
+        self._users_mem[uid] = existing
+        if self._db is not None:
+            try:
+                await self._db.users.update_one(
+                    {"user_id": uid},
+                    {"$set": updates, "$setOnInsert": {"joined_at": now}},
+                    upsert=True,
+                )
+            except Exception as exc:
+                logger.warning("grant_premium error: %s", exc)
+        return new_until
+
+    async def is_user_premium(self, user_id: int) -> bool:
+        profile = await self.get_user_profile(user_id)
+        if not profile or not profile.get("is_premium"):
+            return False
+        until = float(profile.get("premium_until") or 0.0)
+        if until and time.time() > until:
+            # Expired — mark false cleanly
+            profile["is_premium"] = False
+            self._users_mem[int(user_id)] = profile
+            if self._db is not None:
+                try:
+                    await self._db.users.update_one(
+                        {"user_id": int(user_id)},
+                        {"$set": {"is_premium": False}},
+                    )
+                except Exception:
+                    pass
+            return False
+        return True
+
+    async def count_premium_users(self) -> int:
+        now = time.time()
+        if self._db is None:
+            return sum(
+                1 for u in self._users_mem.values()
+                if u.get("is_premium") and float(u.get("premium_until") or 0) > now
+            )
+        try:
+            return int(await self._db.users.count_documents({
+                "is_premium": True,
+                "premium_until": {"$gt": now},
+            }))
+        except Exception:
+            return 0
+
+    async def create_payment_record(self, doc: dict[str, Any]) -> None:
+        pay_ref = str(doc["pay_ref"])
+        self._payments_mem[pay_ref] = dict(doc)
+        if self._db is not None:
+            try:
+                await self._db.payments.insert_one(dict(doc))
+            except Exception as exc:
+                logger.warning("create_payment_record error: %s", exc)
+
+    async def get_payment_record(self, pay_ref: str) -> dict[str, Any] | None:
+        if self._db is not None:
+            try:
+                doc = await self._db.payments.find_one({"pay_ref": pay_ref}, {"_id": 0})
+                if doc:
+                    self._payments_mem[pay_ref] = doc
+                    return doc
+            except Exception:
+                pass
+        return self._payments_mem.get(pay_ref)
+
+    async def claim_payment_record(self, pay_ref: str, payment_id: str) -> bool:
+        now = time.time()
+        if self._db is not None:
+            try:
+                res = await self._db.payments.update_one(
+                    {"pay_ref": pay_ref, "status": "pending"},
+                    {"$set": {"status": "paid", "payment_id": payment_id, "paid_at": now}},
+                )
+                if res.modified_count == 0:
+                    return False
+                if pay_ref in self._payments_mem:
+                    self._payments_mem[pay_ref].update({"status": "paid", "payment_id": payment_id, "paid_at": now})
+                return True
+            except Exception as exc:
+                logger.warning("claim_payment_record error: %s", exc)
+                return False
+        rec = self._payments_mem.get(pay_ref)
+        if not rec or rec.get("status") != "pending":
+            return False
+        rec.update({"status": "paid", "payment_id": payment_id, "paid_at": now})
+        return True

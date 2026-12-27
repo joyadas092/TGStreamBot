@@ -11,8 +11,15 @@
     } catch (_) {}
   }
 
+  const tgUser = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : null;
+
   const state = {
     config: { brand: "StreamFlix", embed_base_url: "https://vegaplay.im", movie_genres: [], tv_genres: [] },
+    user: tgUser,
+    profile: null,
+    serverHistory: [],
+    fsubVerified: false,
+    pendingWatch: null,
     homeData: null,
     heroItem: null,
     currentRoute: "home",
@@ -28,6 +35,71 @@
 
   const LS_MYLIST = "streamflix_mylist_v1";
   const LS_HISTORY = "streamflix_history_v1";
+  const LS_REWARDED_TS = "streamflix_rewarded_last_ts_v1";
+
+  let inAppInitialized = false;
+  let pendingAdWatch = null;
+
+  function isUserPremium() {
+    return Boolean(state.profile && state.profile.is_premium);
+  }
+
+  function getMonetagSdkFunc() {
+    const fnName = (state.config.monetag && state.config.monetag.sdk_func) || "show_12582571";
+    return typeof window[fnName] === "function" ? window[fnName] : null;
+  }
+
+  function rewardedWindowMs(mode) {
+    if (mode === "6h") return 6 * 3600 * 1000;
+    if (mode === "12h") return 12 * 3600 * 1000;
+    if (mode === "24h") return 24 * 3600 * 1000;
+    return 0; // "every"
+  }
+
+  function shouldShowRewardedAd() {
+    if (isUserPremium()) return false;
+    const m = state.config.monetag;
+    if (!m || !m.enabled || !m.rewarded_enabled) return false;
+    const sdk = getMonetagSdkFunc();
+    if (!sdk) return false;
+    const winMs = rewardedWindowMs(m.rewarded_mode || "every");
+    if (winMs <= 0) return true;
+    const lastTs = Number(localStorage.getItem(LS_REWARDED_TS) || "0");
+    return Date.now() - lastTs > winMs;
+  }
+
+  function initInAppInterstitial() {
+    if (inAppInitialized || isUserPremium()) return;
+    const m = state.config.monetag;
+    if (!m || !m.enabled || !m.inapp_enabled) return;
+    const sdk = getMonetagSdkFunc();
+    if (!sdk) return;
+    try {
+      inAppInitialized = true;
+      sdk({
+        type: "inApp",
+        inAppSettings: {
+          frequency: Number(m.inapp_frequency || 2),
+          capping: Number(m.inapp_capping || 0.5),
+          interval: Number(m.inapp_interval || 30),
+          timeout: Number(m.inapp_timeout || 5),
+          everyPage: false,
+        },
+      });
+    } catch (_) {}
+  }
+
+  function openPremiumCheckout() {
+    const bot = (state.config && state.config.bot_username) || "";
+    const url = bot ? `https://t.me/${bot}?start=premium` : "https://t.me/IMDB_Stream_Bot?start=premium";
+    if (tg && tg.openTelegramLink) {
+      try {
+        tg.openTelegramLink(url);
+        return;
+      } catch (_) {}
+    }
+    window.open(url, "_blank", "noopener");
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -79,17 +151,129 @@
 
   function pushHistory(item) {
     if (!item || !item.id) return;
-    let hist = loadStore(LS_HISTORY);
-    hist = hist.filter((x) => !(x.media_type === item.media_type && String(x.id) === String(item.id)));
-    hist.unshift({
+    const entry = {
       id: item.id,
       media_type: item.media_type || "movie",
       title: item.title,
       year: item.year || "",
       rating: item.rating || 0,
       poster: item.poster || item.poster_lg || "",
-    });
-    saveStore(LS_HISTORY, hist.slice(0, 20));
+    };
+    let hist = loadStore(LS_HISTORY);
+    hist = hist.filter((x) => !(x.media_type === entry.media_type && String(x.id) === String(entry.id)));
+    hist.unshift(entry);
+    saveStore(LS_HISTORY, hist.slice(0, 25));
+
+    if (state.user && state.user.id) {
+      fetch("/api/history", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: state.user.id, item: entry }),
+      }).catch(() => {});
+    }
+  }
+
+  async function syncProfile() {
+    if (!state.user || !state.user.id) return;
+    try {
+      const qs = new URLSearchParams({
+        user_id: String(state.user.id),
+        first_name: state.user.first_name || "",
+        username: state.user.username || "",
+        photo_url: state.user.photo_url || "",
+      });
+      const res = await api(`/api/profile?${qs.toString()}`);
+      if (res.ok) {
+        state.profile = res.profile || null;
+        state.serverHistory = Array.isArray(res.history) ? res.history : [];
+      }
+    } catch (_) {}
+  }
+
+  async function checkForceSub(showModalOnFail = true) {
+    if (!state.user || !state.user.id) {
+      return true;
+    }
+    try {
+      const res = await api(`/api/fsub-check?user_id=${encodeURIComponent(state.user.id)}`);
+      if (res.ok) {
+        state.fsubVerified = true;
+        $("fsubModal").classList.add("hidden");
+        return true;
+      }
+      state.fsubVerified = false;
+      if (showModalOnFail) {
+        $("fsubBrand").textContent = state.config.brand || "StreamFlix";
+        const btns = $("fsubButtons");
+        btns.innerHTML = "";
+        (res.missing || []).forEach((ch) => {
+          if (!ch.url) return;
+          const a = document.createElement("a");
+          a.href = ch.url;
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.className = "btn btn-secondary";
+          a.textContent = `📢 ${ch.label || "Join Updates Channel"}`;
+          btns.appendChild(a);
+        });
+        $("fsubModal").classList.remove("hidden");
+      }
+      return false;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  async function renderProfile() {
+    if (state.user && state.user.id) {
+      await syncProfile();
+    }
+    const p = state.profile || state.user;
+    const avatarEl = $("profileAvatar");
+    if (p && p.photo_url) {
+      avatarEl.innerHTML = `<img src="${escapeHtml(p.photo_url)}" alt="" />`;
+    } else {
+      const initial = (p && p.first_name ? p.first_name[0] : "U").toUpperCase();
+      avatarEl.textContent = initial;
+    }
+
+    if (state.user && state.user.id) {
+      $("profileName").textContent = (p && p.first_name) || "Telegram User";
+      $("profileHandle").textContent = p && p.username ? `@${p.username}` : "Telegram Account Connected";
+      $("profileIdBadge").textContent = `ID: ${state.user.id}`;
+      $("profileIdBadge").classList.remove("hidden");
+    } else {
+      $("profileName").textContent = "Guest Viewer";
+      $("profileHandle").textContent = "Open inside Telegram to sync profile & history";
+      $("profileIdBadge").classList.add("hidden");
+    }
+
+    const isPremium = Boolean(state.profile && state.profile.is_premium);
+    $("profilePlanBadge").textContent = isPremium ? "PREMIUM" : "FREE";
+    $("profilePlanBadge").classList.toggle("premium", isPremium);
+    $("statPlan").textContent = isPremium ? "Premium" : "Free";
+    const upgBtn = $("profileUpgradeBtn");
+    if (upgBtn) {
+      const premCfg = state.config.premium || { enabled: true, price_inr: 99, price_stars: 69 };
+      upgBtn.textContent = `👑 Go Premium (${premCfg.price_stars}★ / ₹${premCfg.price_inr})`;
+      upgBtn.classList.toggle("hidden", isPremium || premCfg.enabled === false);
+    }
+
+    const history = state.serverHistory.length ? state.serverHistory : loadStore(LS_HISTORY);
+    const myList = loadStore(LS_MYLIST);
+    $("statWatched").textContent = String(history.length);
+    $("statMyList").textContent = String(myList.length);
+
+    const grid = $("historyGrid");
+    grid.innerHTML = "";
+    if (!history.length) {
+      $("historyEmpty").classList.remove("hidden");
+      $("clearHistoryBtn").classList.add("hidden");
+    } else {
+      $("historyEmpty").classList.add("hidden");
+      $("clearHistoryBtn").classList.remove("hidden");
+      history.forEach((it) => grid.appendChild(createCard(it)));
+    }
   }
 
   function toast(msg) {
@@ -195,6 +379,7 @@
       series: "viewBrowse",
       search: "viewSearch",
       mylist: "viewMyList",
+      profile: "viewProfile",
       player: "viewPlayer",
     };
     const target = $(map[routeName] || "viewHome");
@@ -408,11 +593,35 @@
   function renderVegaplayEmbed(imdbId) {
     const base = (state.config.embed_base_url || "https://vegaplay.im").replace(/\/+$/, "");
     const src = `${base}/${encodeURIComponent(imdbId)}`;
-    return `<iframe src="${src}" width="560" height="315" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0" allowfullscreen allow="autoplay; encrypted-media; fullscreen; picture-in-picture; clipboard-write" referrerpolicy="origin-when-cross-origin" loading="lazy"></iframe>`;
+    return `<iframe src="${src}" width="100%" height="100%" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0" allowfullscreen="true" webkitallowfullscreen="true" mozallowfullscreen="true" allow="autoplay; encrypted-media; fullscreen *; picture-in-picture; clipboard-write" referrerpolicy="origin-when-cross-origin" loading="lazy"></iframe>`;
   }
 
-  async function openPlayer(mediaType, id) {
+  async function openPlayer(mediaType, id, skipAdGate = false) {
     closeDetailModal();
+    if (state.user && state.user.id && !state.fsubVerified) {
+      const ok = await checkForceSub(true);
+      if (!ok) {
+        state.pendingWatch = { mediaType, id };
+        return;
+      }
+    }
+
+    // Monetag Rewarded Interstitial Gate (NO Popup; skipped automatically for Premium users)
+    if (!skipAdGate && shouldShowRewardedAd()) {
+      const m = state.config.monetag || {};
+      const mode = m.rewarded_mode || "every";
+      const premCfg = state.config.premium || { price_inr: 99, price_stars: 69 };
+      $("adGateTitle").textContent = mode === "every" ? "Watch Short Ad to Play" : `Unlock ${mode.toUpperCase()} Ad-Free`;
+      $("adGateMsg").textContent =
+        mode === "every"
+          ? "Watch 1 short ad to start streaming this title — or upgrade to Premium for zero ads!"
+          : `Watch 1 short ad to unlock ${mode} of ad-free streaming — or upgrade to Premium for 30 days!`;
+      $("adUpgradeBtn").textContent = `👑 Go Ad-Free (${premCfg.price_stars}★ / ₹${premCfg.price_inr})`;
+      pendingAdWatch = { mediaType, id };
+      $("adGateModal").classList.remove("hidden");
+      return;
+    }
+
     setActiveView("player");
     $("playerTitle").textContent = "Loading...";
     $("playerMeta").innerHTML = "";
@@ -528,6 +737,9 @@
     } else if (clean === "/mylist") {
       setActiveView("mylist");
       renderMyList();
+    } else if (clean === "/profile") {
+      setActiveView("profile");
+      renderProfile();
     } else {
       setActiveView("home");
       loadHome();
@@ -615,6 +827,28 @@
       if (history.length > 1) history.back();
       else navigate("/");
     });
+    $("playerFullscreenBtn").addEventListener("click", () => {
+      const container = $("playerFrameContainer");
+      if (!container) return;
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+      if (fsEl) {
+        if (document.exitFullscreen) document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
+      } else {
+        if (container.requestFullscreen) container.requestFullscreen();
+        else if (container.webkitRequestFullscreen) container.webkitRequestFullscreen();
+        else if (container.mozRequestFullScreen) container.mozRequestFullScreen();
+        else toast("Use player fullscreen icon");
+      }
+    });
+
+    document.addEventListener("fullscreenchange", () => {
+      const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      const btn = $("playerFullscreenBtn");
+      if (btn) btn.textContent = isFs ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+    });
+
     $("playerTrailerBtn").addEventListener("click", () => {
       if (state.activePlayerItem) openTrailer(state.activePlayerItem.trailer_key);
     });
@@ -630,6 +864,69 @@
         toast("Copy URL from address bar");
       }
     });
+
+    $("fsubVerifyBtn").addEventListener("click", async () => {
+      const btn = $("fsubVerifyBtn");
+      btn.textContent = "Checking...";
+      const ok = await checkForceSub(true);
+      btn.textContent = "🔄 I've Joined — Verify";
+      if (ok) {
+        toast("Verified! Enjoy streaming 🍿");
+        if (state.pendingWatch) {
+          const pw = state.pendingWatch;
+          state.pendingWatch = null;
+          openPlayer(pw.mediaType, pw.id);
+        }
+      } else {
+        toast("Please join the channel first!");
+      }
+    });
+
+    $("clearHistoryBtn").addEventListener("click", async () => {
+      saveStore(LS_HISTORY, []);
+      state.serverHistory = [];
+      if (state.user && state.user.id) {
+        try {
+          await fetch(`/api/history?user_id=${encodeURIComponent(state.user.id)}`, { method: "DELETE" });
+        } catch (_) {}
+      }
+      toast("Watch history cleared");
+      renderProfile();
+    });
+
+    $("profileUpgradeBtn").addEventListener("click", openPremiumCheckout);
+    $("adUpgradeBtn").addEventListener("click", () => {
+      $("adGateModal").classList.add("hidden");
+      openPremiumCheckout();
+    });
+    $("adCancelBtn").addEventListener("click", () => {
+      $("adGateModal").classList.add("hidden");
+      pendingAdWatch = null;
+    });
+    $("adWatchBtn").addEventListener("click", async () => {
+      const btn = $("adWatchBtn");
+      const sdk = getMonetagSdkFunc();
+      btn.disabled = true;
+      btn.textContent = "Loading ad...";
+      try {
+        if (sdk) {
+          await sdk();
+          const m = state.config.monetag || {};
+          if (m.rewarded_mode && m.rewarded_mode !== "every") {
+            localStorage.setItem(LS_REWARDED_TS, String(Date.now()));
+          }
+        }
+      } catch (_) {
+        // Proceed gracefully if ad blocked/unavailable
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "▶️ Watch Short Ad & Play";
+        $("adGateModal").classList.add("hidden");
+        const target = pendingAdWatch;
+        pendingAdWatch = null;
+        if (target) openPlayer(target.mediaType, target.id, true);
+      }
+    });
   }
 
   async function init() {
@@ -641,6 +938,12 @@
 
     bindEvents();
     handleRoute(location.pathname);
+
+    if (state.user && state.user.id) {
+      await syncProfile();
+      checkForceSub(true);
+    }
+    initInAppInterstitial();
   }
 
   init();

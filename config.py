@@ -71,6 +71,13 @@ class Config:
     force_sub_request_ttl_seconds: int
     embed_check_interval_minutes: int = 30
     embed_monitor_test_id: str = "tt33044571"
+    monetag_zone_id: str = "12582571"
+    monetag_sdk_func: str = "show_12582571"
+    premium_days: int = 30
+    premium_price_inr: int = 99
+    premium_price_stars: int = 69
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
 
     @property
     def is_https_webapp(self) -> bool:
@@ -147,4 +154,11 @@ def load_config() -> Config:
         force_sub_request_ttl_seconds=max(0, int(ttl_hours * 3600)),
         embed_check_interval_minutes=max(5, _parse_int(os.getenv("EMBED_CHECK_INTERVAL_MINUTES"), 30)),
         embed_monitor_test_id=(os.getenv("EMBED_MONITOR_TEST_ID", "tt33044571").strip() or "tt33044571"),
+        monetag_zone_id=(os.getenv("MONETAG_ZONE_ID", "12582571").strip() or "12582571"),
+        monetag_sdk_func=(os.getenv("MONETAG_SDK_FUNC", "show_12582571").strip() or "show_12582571"),
+        premium_days=max(1, _parse_int(os.getenv("PREMIUM_DAYS"), 30)),
+        premium_price_inr=max(1, _parse_int(os.getenv("PREMIUM_PRICE_INR"), 99)),
+        premium_price_stars=max(1, _parse_int(os.getenv("PREMIUM_PRICE_STARS"), 69)),
+        razorpay_key_id=os.getenv("RAZORPAY_KEY_ID", "").strip(),
+        razorpay_key_secret=os.getenv("RAZORPAY_KEY_SECRET", "").strip(),
     )

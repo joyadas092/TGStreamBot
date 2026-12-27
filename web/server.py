@@ -8,6 +8,10 @@ from pathlib import Path
 from aiohttp import web
 
 from config import Config
+from core.ads_config import get_monetag_config
+from core.database import Database
+from core.force_sub import _bot_api_check_member, _chat_ref_for, get_fsub_config, get_targets
+from core.premium import get_payment_config
 from core.tmdb import MOVIE_GENRES, TV_GENRES, TMDBClient
 
 logger = logging.getLogger(__name__)
@@ -15,16 +19,26 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
 
-def create_web_app(config: Config, tmdb: TMDBClient) -> web.Application:
+def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None) -> web.Application:
     app = web.Application()
 
     async def handle_health(_: web.Request) -> web.Response:
         return web.json_response({"ok": True, "brand": config.app_brand_name})
 
-    async def handle_config(_: web.Request) -> web.Response:
+    async def handle_config(request: web.Request) -> web.Response:
+        monetag = await get_monetag_config(db, config)
+        pay_cfg = await get_payment_config(db)
         return web.json_response({
             "brand": config.app_brand_name,
             "embed_base_url": tmdb.embed_base_url,
+            "bot_username": request.app.get("bot_username") or "",
+            "monetag": monetag,
+            "premium": {
+                "enabled": bool(pay_cfg.get("enabled", True)),
+                "price_inr": config.premium_price_inr,
+                "price_stars": config.premium_price_stars,
+                "days": config.premium_days,
+            },
             "movie_genres": [{"id": k, "name": v} for k, v in MOVIE_GENRES.items()],
             "tv_genres": [{"id": k, "name": v} for k, v in TV_GENRES.items()],
         })
@@ -84,6 +98,88 @@ def create_web_app(config: Config, tmdb: TMDBClient) -> web.Application:
             return web.json_response({"error": "Not found"}, status=404)
         return web.json_response(details)
 
+    async def handle_fsub_check(request: web.Request) -> web.Response:
+        raw_uid = (request.query.get("user_id") or "").strip()
+        fsub = await get_fsub_config(db, config)
+        if not fsub.get("enabled", True):
+            return web.json_response({"ok": True, "missing": []})
+        targets = get_targets(config, fsub.get("channels"), fsub.get("invite_urls"))
+        if not targets:
+            return web.json_response({"ok": True, "missing": []})
+
+        all_links = [
+            {"label": f"Join Channel {i + 1}" if len(targets) > 1 else "Join Updates Channel", "url": t["url"]}
+            for i, t in enumerate(targets)
+            if t.get("url")
+        ]
+
+        if not raw_uid.isdigit():
+            # Opened outside Telegram Mini App — return links so UI can show a soft subscribe banner
+            return web.json_response({"ok": True, "guest": True, "channels": all_links, "missing": []})
+
+        uid = int(raw_uid)
+        if not fsub.get("check_admins", True) and uid in config.admins:
+            return web.json_response({"ok": True, "missing": []})
+
+        missing: list[dict[str, str]] = []
+        for idx, t in enumerate(targets):
+            ref = t.get("ref")
+            if ref is None:
+                continue
+            status = await _bot_api_check_member(config.bot_token, ref, uid)
+            if status == "active":
+                continue
+            # Also check pending join request in MongoDB for private channels
+            if db is not None and isinstance(ref, int):
+                if await db.has_join_request(uid, ref, max_age_seconds=config.force_sub_request_ttl_seconds):
+                    continue
+            missing.append({
+                "label": f"Join Channel {idx + 1}" if len(targets) > 1 else "Join Updates Channel",
+                "url": t.get("url") or "",
+            })
+
+        return web.json_response({"ok": len(missing) == 0, "missing": missing, "channels": all_links})
+
+    async def handle_profile_get(request: web.Request) -> web.Response:
+        raw_uid = (request.query.get("user_id") or "").strip()
+        if not raw_uid.isdigit() or db is None:
+            return web.json_response({"ok": False, "error": "user_id required"}, status=400)
+        uid = int(raw_uid)
+        first_name = (request.query.get("first_name") or "").strip()
+        username = (request.query.get("username") or "").strip() or None
+        photo_url = (request.query.get("photo_url") or "").strip() or None
+        profile = await db.upsert_user(uid, first_name=first_name, username=username, photo_url=photo_url)
+        is_prem = await db.is_user_premium(uid)
+        profile = dict(profile or {})
+        profile["is_premium"] = is_prem
+        history = await db.get_watch_history(uid, limit=30)
+        return web.json_response({
+            "ok": True,
+            "profile": profile,
+            "history": history,
+        })
+
+    async def handle_history_post(request: web.Request) -> web.Response:
+        if db is None:
+            return web.json_response({"ok": False}, status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        raw_uid = str(body.get("user_id") or "").strip()
+        item = body.get("item")
+        if not raw_uid.isdigit() or not isinstance(item, dict):
+            return web.json_response({"ok": False, "error": "Invalid payload"}, status=400)
+        await db.add_watch_history(int(raw_uid), item)
+        return web.json_response({"ok": True})
+
+    async def handle_history_delete(request: web.Request) -> web.Response:
+        raw_uid = (request.query.get("user_id") or "").strip()
+        if not raw_uid.isdigit() or db is None:
+            return web.json_response({"ok": False}, status=400)
+        await db.clear_watch_history(int(raw_uid))
+        return web.json_response({"ok": True})
+
     async def handle_index(_: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
 
@@ -96,6 +192,10 @@ def create_web_app(config: Config, tmdb: TMDBClient) -> web.Application:
     app.router.add_get("/api/tv/{tmdb_id}/season/{season_number}", handle_season)
     app.router.add_get("/api/genre/{media_type}/{genre_id}", handle_genre)
     app.router.add_get("/api/imdb/{imdb_id}", handle_imdb)
+    app.router.add_get("/api/fsub-check", handle_fsub_check)
+    app.router.add_get("/api/profile", handle_profile_get)
+    app.router.add_post("/api/history", handle_history_post)
+    app.router.add_delete("/api/history", handle_history_delete)
 
     # Static assets
     app.router.add_static("/static", path=str(STATIC_DIR), name="static")
@@ -107,5 +207,6 @@ def create_web_app(config: Config, tmdb: TMDBClient) -> web.Application:
     app.router.add_get("/movies", handle_index)
     app.router.add_get("/series", handle_index)
     app.router.add_get("/mylist", handle_index)
+    app.router.add_get("/profile", handle_index)
 
     return app

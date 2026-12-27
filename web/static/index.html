@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="//libtl.com/sdk.js" data-zone="12582571" data-sdk="show_12582571"></script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -21,9 +22,11 @@
         <button class="nav-link" data-route="movies">Movies</button>
         <button class="nav-link" data-route="series">TV Series</button>
         <button class="nav-link" data-route="mylist">My List</button>
+        <button class="nav-link" data-route="profile">Profile</button>
       </nav>
     </div>
     <div class="nav-right">
+      <a href="https://t.me/imoviesmagic" target="_blank" rel="noopener" class="nav-join-btn">📢 Join Channel</a>
       <button id="openSearchBtn" class="icon-btn" aria-label="Search">
         <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="11" cy="11" r="7"></circle>
@@ -55,6 +58,9 @@
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
               <span>More Info</span>
             </button>
+            <a href="https://t.me/imoviesmagic" target="_blank" rel="noopener" class="btn btn-join-tg">
+              <span>📢 Join Channel</span>
+            </a>
             <button class="btn btn-icon-pill" id="heroListBtn" title="Add to My List">+</button>
           </div>
         </div>
@@ -109,6 +115,52 @@
       </div>
     </section>
 
+    <!-- PROFILE & HISTORY VIEW -->
+    <section id="viewProfile" class="view">
+      <div class="profile-wrap">
+        <div class="profile-card">
+          <div class="profile-avatar" id="profileAvatar">U</div>
+          <div class="profile-info">
+            <h2 id="profileName">Guest Viewer</h2>
+            <p class="profile-sub" id="profileHandle">Open inside Telegram to sync your profile</p>
+            <div class="profile-badges">
+              <span class="plan-badge" id="profilePlanBadge">FREE</span>
+              <span class="meta-pill hidden" id="profileIdBadge"></span>
+            </div>
+          </div>
+          <button class="btn btn-premium hidden" id="profileUpgradeBtn">👑 Go Premium</button>
+        </div>
+
+        <div class="profile-stats">
+          <div class="stat-box">
+            <div class="stat-num" id="statWatched">0</div>
+            <div class="stat-label">Watched</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num" id="statMyList">0</div>
+            <div class="stat-label">My List</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-num" id="statPlan">Free</div>
+            <div class="stat-label">Account</div>
+          </div>
+        </div>
+
+        <div class="history-section">
+          <div class="history-header">
+            <h3>My Watch History</h3>
+            <button class="btn btn-sm btn-secondary" id="clearHistoryBtn">Clear History</button>
+          </div>
+          <div id="historyGrid" class="poster-grid compact"></div>
+          <div id="historyEmpty" class="empty-state hidden">
+            <div class="empty-icon">🕒</div>
+            <h3>No watch history yet</h3>
+            <p>Movies and series you open will appear here automatically.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- PLAYER VIEW -->
     <section id="viewPlayer" class="view">
       <div class="player-topbar">
@@ -117,6 +169,7 @@
           <span>Back</span>
         </button>
         <div class="player-top-actions">
+          <button class="btn btn-sm btn-secondary" id="playerFullscreenBtn">⛶ Fullscreen</button>
           <button class="btn btn-sm btn-secondary" id="playerTrailerBtn">Trailer</button>
           <button class="btn btn-sm btn-secondary" id="playerListBtn">+ My List</button>
           <button class="btn btn-sm btn-secondary" id="playerShareBtn">Share Link</button>
@@ -133,6 +186,17 @@
           <p id="playerErrorMsg">This title doesn't have an IMDb ID listed on TMDB yet.</p>
           <button class="btn btn-play" id="playerErrTrailerBtn">Watch Trailer Instead</button>
         </div>
+      </div>
+
+      <!-- Join Channel Bar directly below player -->
+      <div class="player-join-bar">
+        <div class="player-join-text">
+          <strong>📢 Get Latest Movies &amp; Updates Daily!</strong>
+          <span>Join our official Telegram channel for instant updates.</span>
+        </div>
+        <a href="https://t.me/imoviesmagic" target="_blank" rel="noopener" class="btn btn-join-tg">
+          <span>Join Channel</span>
+        </a>
       </div>
 
       <div class="player-meta-wrap" id="playerMetaWrap">
@@ -206,6 +270,36 @@
     </div>
   </div>
 
+  <!-- Monetag Rewarded Interstitial Gate Modal (NO Popup) -->
+  <div id="adGateModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="fsub-sheet">
+      <div class="fsub-icon">🎬</div>
+      <h2 id="adGateTitle">Unlock Stream</h2>
+      <p id="adGateMsg">Watch 1 short ad to continue streaming — or upgrade to Premium for 100% ad-free access.</p>
+      <div class="fsub-buttons">
+        <button id="adWatchBtn" class="btn btn-play fsub-verify-btn">▶️ Watch Short Ad &amp; Play</button>
+        <button id="adUpgradeBtn" class="btn btn-premium fsub-verify-btn">👑 Go Ad-Free (69★ / ₹99)</button>
+        <button id="adCancelBtn" class="btn btn-secondary fsub-verify-btn">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Subscribe Gate Modal (Force Sub inside Web App) -->
+  <div id="fsubModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop"></div>
+    <div class="fsub-sheet">
+      <div class="fsub-icon">📢</div>
+      <h2>Join Our Channel to Watch</h2>
+      <p>
+        Subscribe to our updates channel to unlock unlimited streaming in <strong id="fsubBrand">StreamFlix</strong>.<br />
+        <span class="fsub-hi">स्ट्रीम देखने के लिए कृपया हमारे अपडेट्स चैनल को जॉइन करें।</span>
+      </p>
+      <div id="fsubButtons" class="fsub-buttons"></div>
+      <button id="fsubVerifyBtn" class="btn btn-play fsub-verify-btn">🔄 I've Joined — Verify</button>
+    </div>
+  </div>
+
   <!-- Mobile Bottom Navigation -->
   <nav class="bottom-nav" id="bottomNav">
     <button class="bnav-item active" data-route="home">
@@ -220,13 +314,13 @@
       <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"></rect><line x1="7" y1="4" x2="7" y2="20"></line><line x1="17" y1="4" x2="17" y2="20"></line></svg>
       <span>Movies</span>
     </button>
-    <button class="bnav-item" data-route="series">
-      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="15" rx="2"></rect><polyline points="17 2 12 7 7 2"></polyline></svg>
-      <span>Series</span>
-    </button>
     <button class="bnav-item" data-route="mylist">
       <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
       <span>My List</span>
+    </button>
+    <button class="bnav-item" data-route="profile">
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+      <span>Profile</span>
     </button>
   </nav>
 
