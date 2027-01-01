@@ -250,6 +250,7 @@ class TestStreamWebBotPayPalMultiPlan(unittest.TestCase):
             plan_cbs = [b.callback_data for r in plan_kb.inline_keyboard for b in r]
             self.assertIn("₹449", plan_txt)
             self.assertIn("$9 USD", plan_txt)
+            self.assertEqual(plan_cbs[0], "prem:pay:rzp_qr:6m")
             self.assertIn("prem:pay:rzp:6m", plan_cbs)
             self.assertIn("prem:pay:paypal:6m", plan_cbs)
             self.assertIn("prem:pay:stars:6m", plan_cbs)
@@ -417,6 +418,165 @@ class TestStreamWebBotPayPalMultiPlan(unittest.TestCase):
             self.assertIn("enterMobileLandscape", js_src)
 
         asyncio.run(_exercise())
+
+    def test_razorpay_upi_qr_and_clean_crop(self):
+        import io
+        from PIL import Image, ImageDraw
+        from bot.handlers import register_handlers
+
+        # Build synthetic 300x500 Razorpay poster PNG with header bar + middle dark QR square
+        poster = Image.new("RGB", (300, 500), "white")
+        draw = ImageDraw.Draw(poster)
+        draw.rectangle([20, 20, 280, 60], fill=(10, 10, 10))     # top header (<20%)
+        draw.rectangle([70, 140, 230, 300], fill=(5, 5, 5))     # QR area (20%..70%)
+        draw.rectangle([50, 390, 250, 460], fill=(15, 15, 15))  # bottom text (>70%)
+        raw_buf = io.BytesIO()
+        poster.save(raw_buf, format="PNG")
+        poster_bytes = raw_buf.getvalue()
+
+        cropped_bytes = premium.crop_clean_qr(poster_bytes)
+        cropped_img = Image.open(io.BytesIO(cropped_bytes))
+        self.assertEqual(cropped_img.size[0], cropped_img.size[1])
+        self.assertLess(cropped_img.size[1], 300)
+
+        cfg = _make_config()
+        db = Database()
+        tmdb = TMDBClient(api_key="tmdb")
+        fake_bot = _FakeBot()
+        register_handlers(fake_bot, cfg, db, tmdb)
+        cb_map = {fn.__name__: fn for fn in fake_bot.callback_handlers}
+
+        class _BinaryResp:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def read(self):
+                return poster_bytes
+
+            async def text(self):
+                return ""
+
+        qr_api_calls = []
+
+        def _rzp_qr_http(method, url, kwargs):
+            qr_api_calls.append((method, url, kwargs.get("json")))
+            if url == "https://api.razorpay.com/v1/payments/qr_codes":
+                pl = kwargs.get("json") or {}
+                # Exercise close_by retry fallback on first call, succeed on retry!
+                if "close_by" in pl:
+                    return _FakeHttpResp(400, {"error": {"description": "close_by is not allowed"}})
+                return _FakeHttpResp(201, {"id": "qr_RZP_001", "image_url": "https://rzp.io/i/qr001.png"})
+            if url == "https://rzp.io/i/qr001.png":
+                return _BinaryResp()
+            if url == "https://api.razorpay.com/v1/payments/qr_codes/qr_RZP_001":
+                return _FakeHttpResp(200, {
+                    "id": "qr_RZP_001",
+                    "status": "closed",
+                    "payments_amount_received": 9900,
+                    "payments_count_received": 1,
+                    "payments": [{"id": "pay_UPI_9900"}],
+                })
+            raise AssertionError(f"Unexpected QR URL: {method} {url}")
+
+        async def _run_qr():
+            user = SimpleNamespace(id=8888, first_name="QRUser", username="qruser")
+            photo_posts = []
+
+            async def _reply_photo(photo, caption="", **kwargs):
+                msg = SimpleNamespace(
+                    chat=SimpleNamespace(id=8888),
+                    id=200 + len(photo_posts),
+                    photo=[SimpleNamespace(file_id="f1")],
+                    caption=caption,
+                    kwargs=kwargs,
+                )
+                msg.delete = AsyncMock()
+                msg.reply_text = AsyncMock()
+                photo_posts.append((photo, caption, kwargs))
+                return msg
+
+            async def _reply_text(text, **kwargs):
+                m = SimpleNamespace(chat=SimpleNamespace(id=8888), id=300, text=text)
+                m.edit_text = AsyncMock()
+                m.delete = AsyncMock()
+                return m
+
+            with patch.object(premium, "create_http_session", side_effect=lambda **kw: _FakeSession(_rzp_qr_http)):
+                q_qr = SimpleNamespace(
+                    from_user=user,
+                    data="prem:pay:rzp_qr:1m",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(chat=SimpleNamespace(id=8888), id=90, reply_text=_reply_text, reply_photo=_reply_photo),
+                )
+                await cb_map["cb_premium"](fake_bot, q_qr)
+                self.assertEqual(len(photo_posts), 1)
+                photo_bio, qr_cap, qr_kw = photo_posts[0]
+                self.assertGreater(len(photo_bio.getvalue()), 100)
+                self.assertIn("UPI QR (Scan &amp; Pay)", qr_cap)
+                self.assertIn("₹99", qr_cap)
+                chk_cb = qr_kw["reply_markup"].inline_keyboard[0][0].callback_data
+                self.assertTrue(chk_cb.startswith("prem:chk:QR_"))
+
+                # Verify payment -> activates 30 days Premium cleanly
+                q_chk = SimpleNamespace(
+                    from_user=user,
+                    data=chk_cb,
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(chat=SimpleNamespace(id=8888), id=91, reply_text=_reply_text),
+                )
+                await cb_map["cb_premium"](fake_bot, q_chk)
+                self.assertTrue(await db.is_user_premium(8888))
+
+                # Ensure close_by retry succeeded cleanly
+                post_qr_calls = [u for m, u, _ in qr_api_calls if m == "POST" and u.endswith("/qr_codes")]
+                self.assertEqual(len(post_qr_calls), 2)
+
+                # Test cancelling a QR photo message deletes cleanly instead of edit_text error
+                q_qr2 = SimpleNamespace(
+                    from_user=user,
+                    data="prem:pay:rzp_qr:1m",
+                    answer=AsyncMock(),
+                    message=SimpleNamespace(chat=SimpleNamespace(id=8888), id=92, reply_text=_reply_text, reply_photo=_reply_photo),
+                )
+                await cb_map["cb_premium"](fake_bot, q_qr2)
+                cancel_cb = photo_posts[1][2]["reply_markup"].inline_keyboard[1][1].callback_data
+                qr_msg_mock = SimpleNamespace(
+                    chat=SimpleNamespace(id=8888),
+                    id=201,
+                    photo=[SimpleNamespace(file_id="f2")],
+                    delete=AsyncMock(),
+                    reply_text=AsyncMock(),
+                )
+                q_cancel = SimpleNamespace(from_user=user, data=cancel_cb, answer=AsyncMock(), message=qr_msg_mock)
+                await cb_map["cb_premium"](fake_bot, q_cancel)
+                qr_msg_mock.delete.assert_awaited_once()
+                qr_msg_mock.reply_text.assert_awaited_once()
+
+            # Toggle UPI QR & Link controls in /admin -> Payments
+            admin_user = SimpleNamespace(id=849188964, first_name="Admin", username="admin")
+            q_adm = SimpleNamespace(
+                from_user=admin_user,
+                data="adm:pay",
+                answer=AsyncMock(),
+                message=SimpleNamespace(chat=SimpleNamespace(id=849188964), id=95, edit_text=AsyncMock(), reply_text=_reply_text),
+            )
+            await cb_map["cb_admin"](fake_bot, q_adm)
+            self.assertIn("Razorpay UPI QR:", q_adm.message.edit_text.call_args.args[0])
+            q_adm.data = "adm:pay_qr"
+            await cb_map["cb_admin"](fake_bot, q_adm)
+            self.assertFalse((await premium.get_payment_config(db))["rzp_qr_enabled"])
+            await cb_map["cb_admin"](fake_bot, q_adm)
+
+            for task in list(asyncio.all_tasks()):
+                if task is not asyncio.current_task() and not task.done():
+                    task.cancel()
+
+        asyncio.run(_run_qr())
 
 
 if __name__ == "__main__":

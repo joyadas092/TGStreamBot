@@ -86,6 +86,7 @@ class Config:
     premium_price_usd: float = 2.0
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
+    razorpay_clean_qr_only: bool = True
     paypal_client_id: str = ""
     paypal_client_secret: str = ""
     paypal_mode: str = "live"
@@ -174,6 +175,7 @@ def load_config() -> Config:
         premium_price_usd=max(0.5, _parse_float(os.getenv("PREMIUM_PRICE_USD"), 2.0)),
         razorpay_key_id=os.getenv("RAZORPAY_KEY_ID", "").strip(),
         razorpay_key_secret=os.getenv("RAZORPAY_KEY_SECRET", "").strip(),
+        razorpay_clean_qr_only=_parse_bool(os.getenv("RAZORPAY_CLEAN_QR_ONLY"), True),
         paypal_client_id=os.getenv("PAYPAL_CLIENT_ID", "").strip(),
         paypal_client_secret=os.getenv("PAYPAL_CLIENT_SECRET", "").strip(),
         paypal_mode=(os.getenv("PAYPAL_MODE", "live").strip().lower() or "live"),

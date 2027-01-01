@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import io
 import logging
 import re
 import time
@@ -62,6 +63,7 @@ from core.premium import (
     PAYMENT_SESSION_TTL,
     create_paypal_order,
     create_razorpay_link,
+    create_razorpay_upi_qr,
     format_expiry_ist,
     format_usd,
     get_payment_config,
@@ -615,8 +617,11 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         elif gw == "stars":
             amt_str = f"{int(amt)} ⭐ Telegram Stars"
             gw_badge = f"{int(amt)} Stars"
+        elif gw in ("razorpay_qr", "razorpay_upiqr"):
+            amt_str = f"₹{int(amt)} (Razorpay UPI QR)"
+            gw_badge = f"Razorpay QR ₹{int(amt)}"
         else:
-            amt_str = f"₹{int(amt)} (Razorpay UPI/Card)"
+            amt_str = f"₹{int(amt)} (Razorpay Link)"
             gw_badge = f"Razorpay ₹{int(amt)}"
 
         msg_txt = (
@@ -644,9 +649,9 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
 
     def _start_gateway_poller_and_cleanup(pay_ref: str, chat_id: int, message_id: int) -> None:
         async def _poll() -> None:
-            checks = max(1, PAYMENT_SESSION_TTL // 12)
+            checks = max(1, PAYMENT_SESSION_TTL // 10)
             for _ in range(checks):
-                await asyncio.sleep(12)
+                await asyncio.sleep(10)
                 rec = await db.get_payment_record(pay_ref)
                 if not rec or rec.get("status") != "pending":
                     return
@@ -676,9 +681,15 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     def _build_plan_gateway_kb(plan: dict[str, Any], pay_cfg: dict[str, Any]) -> InlineKeyboardMarkup:
         pid = plan["plan_id"]
         rows: list[list[InlineKeyboardButton]] = []
-        if pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config):
+        rzp_master = pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config)
+        if rzp_master and pay_cfg.get("rzp_qr_enabled", True):
             rows.append([InlineKeyboardButton(
-                f"💳 Pay ₹{int(plan['price_inr'])} (UPI / GPay / Card)",
+                f"📱 Instant UPI QR (Scan & Pay ₹{int(plan['price_inr'])})",
+                callback_data=f"prem:pay:rzp_qr:{pid}",
+            )])
+        if rzp_master and pay_cfg.get("rzp_link_enabled", True):
+            rows.append([InlineKeyboardButton(
+                f"💳 Cards / GPay / NetBanking Link (₹{int(plan['price_inr'])})",
                 callback_data=f"prem:pay:rzp:{pid}",
             )])
         row_intl: list[InlineKeyboardButton] = []
@@ -750,15 +761,15 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                 await query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             return
 
-        # Support both new prem:pay:<gw>:<pid> and legacy prem:stars / prem:rzp buttons
+        # Support both new prem:pay:<gw>:<pid> and legacy prem:stars / prem:rzp / prem:rzp_qr buttons
         gw = ""
         pid = "1m"
         if action == "pay" and len(parts) >= 4:
             gw, pid = parts[2], parts[3]
-        elif action in ("stars", "rzp"):
+        elif action in ("stars", "rzp", "rzp_qr"):
             gw, pid = action, "1m"
 
-        if gw in ("stars", "rzp", "paypal"):
+        if gw in ("stars", "rzp", "rzp_qr", "paypal"):
             if not pay_cfg.get("enabled", True):
                 await query.answer("Payments are currently disabled.", show_alert=True)
                 return
@@ -808,6 +819,56 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                 return
 
             sup_line = f"\n💬 <b>Support:</b> @{config.support_username}" if config.support_username else ""
+
+            if gw == "rzp_qr":
+                if not pay_cfg.get("razorpay_enabled", True) or not pay_cfg.get("rzp_qr_enabled", True):
+                    await query.answer("UPI QR payment is currently disabled.", show_alert=True)
+                    return
+                if not is_razorpay_configured(config):
+                    await query.answer("Razorpay is not configured.", show_alert=True)
+                    return
+                await query.answer("⏳ Generating Instant UPI QR...")
+                wait_msg = await query.message.reply_text("⏳ <i>Creating Instant UPI QR code...</i>", parse_mode=ParseMode.HTML)
+                qr = await create_razorpay_upi_qr(config, db, user.id, user.first_name or "", user.username or "", plan=plan)
+                if not qr:
+                    try:
+                        await wait_msg.edit_text("❌ Could not generate UPI QR right now. Please try Card/Link or retry.")
+                    except RPCError:
+                        pass
+                    return
+                qr_bio = io.BytesIO(qr["qr_bytes"])
+                qr_bio.name = f"upi_qr_{qr['pay_ref']}.png"
+                qr_bio.seek(0)
+                nav_rows = [
+                    [InlineKeyboardButton("✅ I Have Paid — Verify", callback_data=f"prem:chk:{qr['pay_ref']}")],
+                ]
+                footer_row = [InlineKeyboardButton("❌ Cancel", callback_data=f"prem:cancel:{qr['pay_ref']}")]
+                if config.support_username:
+                    footer_row.insert(0, InlineKeyboardButton("💬 Support", url=f"https://t.me/{config.support_username}"))
+                nav_rows.append(footer_row)
+                caption = (
+                    f"👑 <b>{html.escape(config.app_brand_name)} — {html.escape(plan['label'])} ({int(plan['days'])} Days)</b>\n"
+                    f"💰 <b>Amount:</b> <code>₹{int(plan['price_inr'])}</code>\n"
+                    f"🔑 <b>Ref:</b> <code>{qr['pay_ref']}</code>\n\n"
+                    "<b>➡️ Pay using UPI QR (Scan &amp; Pay)</b>\n"
+                    "1️⃣ Save / Screenshot this QR code.\n"
+                    f"2️⃣ Open GPay / PhonePe / Paytm / BHIM &amp; pay exact <b>₹{int(plan['price_inr'])}</b>.\n"
+                    "3️⃣ Premium activates <b>automatically in ~10s</b> (or tap <b>✅ I Have Paid — Verify</b>).\n\n"
+                    f"⏳ <i>QR auto-expires &amp; deletes in 15 minutes.</i>{sup_line}"
+                )
+                try:
+                    await wait_msg.delete()
+                except Exception:
+                    pass
+                post = await query.message.reply_photo(
+                    photo=qr_bio,
+                    caption=caption,
+                    reply_markup=InlineKeyboardMarkup(nav_rows),
+                    parse_mode=ParseMode.HTML,
+                )
+                await db.update_payment_metadata(qr["pay_ref"], {"post_chat_id": post.chat.id, "post_message_id": post.id})
+                _start_gateway_poller_and_cleanup(qr["pay_ref"], post.chat.id, post.id)
+                return
 
             if gw == "rzp":
                 if not pay_cfg.get("razorpay_enabled", True):
@@ -925,10 +986,17 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                 return
             await db.cancel_payment_record(pay_ref)
             await query.answer("Checkout cancelled.")
-            try:
-                await query.message.edit_text("❌ Payment cancelled. Use /premium anytime to subscribe.")
-            except RPCError:
-                pass
+            if getattr(query.message, "photo", None):
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+                await query.message.reply_text("❌ Payment cancelled. Use /premium anytime to subscribe.")
+            else:
+                try:
+                    await query.message.edit_text("❌ Payment cancelled. Use /premium anytime to subscribe.")
+                except RPCError:
+                    pass
             return
 
     @app.on_pre_checkout_query()
@@ -1259,12 +1327,15 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             for p in plans
         )
         pp_on = pay_cfg.get("paypal_enabled", True)
+        qr_on = pay_cfg.get("razorpay_enabled", True) and pay_cfg.get("rzp_qr_enabled", True)
+        lnk_on = pay_cfg.get("razorpay_enabled", True) and pay_cfg.get("rzp_link_enabled", True)
         text = (
             "💳 <b>Premium Payment Settings</b>\n\n"
             f"• <b>Active Premium Users:</b> {prem_count}\n"
             f"• <b>Payments Master:</b> {'🟢 ON' if pay_cfg['enabled'] else '🔴 OFF'}\n"
             f"• <b>Telegram Stars (XTR):</b> {'🟢 ON' if pay_cfg['stars_enabled'] else '🔴 OFF'}\n"
-            f"• <b>Razorpay (UPI/Card):</b> {'🟢 ON' if pay_cfg['razorpay_enabled'] else '🔴 OFF'} ({'Keys ✅' if is_razorpay_configured(config) else 'Keys ❌'})\n"
+            f"• <b>Razorpay UPI QR:</b> {'🟢 ON' if qr_on else '🔴 OFF'} ({'Keys ✅' if is_razorpay_configured(config) else 'Keys ❌'})\n"
+            f"• <b>Razorpay Link:</b> {'🟢 ON' if lnk_on else '🔴 OFF'}\n"
             f"• <b>PayPal (USD):</b> {'🟢 ON' if pp_on else '🔴 OFF'} ({'Keys ✅' if is_paypal_configured(config) else 'Keys ❌'})\n\n"
             f"<b>Plans:</b>\n{plan_lines}\n\n"
             "Manual grant: <code>/grantprem &lt;user_id&gt; [days]</code>"
@@ -1272,13 +1343,14 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"Payments: {'ON ✅' if pay_cfg['enabled'] else 'OFF ❌'}", callback_data="adm:pay_master")],
             [
-                InlineKeyboardButton(f"Stars: {'ON ✅' if pay_cfg['stars_enabled'] else 'OFF ❌'}", callback_data="adm:pay_stars"),
-                InlineKeyboardButton(f"Razorpay: {'ON ✅' if pay_cfg['razorpay_enabled'] else 'OFF ❌'}", callback_data="adm:pay_rzp"),
+                InlineKeyboardButton(f"UPI QR: {'ON ✅' if qr_on else 'OFF ❌'}", callback_data="adm:pay_qr"),
+                InlineKeyboardButton(f"RZP Link: {'ON ✅' if lnk_on else 'OFF ❌'}", callback_data="adm:pay_link"),
             ],
             [
+                InlineKeyboardButton(f"Stars: {'ON ✅' if pay_cfg['stars_enabled'] else 'OFF ❌'}", callback_data="adm:pay_stars"),
                 InlineKeyboardButton(f"PayPal: {'ON ✅' if pp_on else 'OFF ❌'}", callback_data="adm:pay_paypal"),
-                InlineKeyboardButton("📋 Manage Plans (1m/3m/6m)", callback_data="adm:pay_plans"),
             ],
+            [InlineKeyboardButton("📋 Manage Plans (1m/3m/6m)", callback_data="adm:pay_plans")],
             [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm:refresh")],
         ])
         return text, kb
@@ -1400,6 +1472,16 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             pc = await get_payment_config(db)
             await update_payment_config(db, {"stars_enabled": not pc["stars_enabled"]})
             await query.answer("Toggled Stars!")
+            await _edit(*await _build_pay_panel())
+        elif action == "pay_qr":
+            pc = await get_payment_config(db)
+            await update_payment_config(db, {"razorpay_enabled": True, "rzp_qr_enabled": not pc.get("rzp_qr_enabled", True)})
+            await query.answer("Toggled Razorpay UPI QR!")
+            await _edit(*await _build_pay_panel())
+        elif action == "pay_link":
+            pc = await get_payment_config(db)
+            await update_payment_config(db, {"razorpay_enabled": True, "rzp_link_enabled": not pc.get("rzp_link_enabled", True)})
+            await query.answer("Toggled Razorpay Link!")
             await _edit(*await _build_pay_panel())
         elif action == "pay_rzp":
             pc = await get_payment_config(db)

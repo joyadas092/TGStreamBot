@@ -14,6 +14,7 @@ import asyncio
 import base64
 import copy
 import datetime as dt_mod
+import io
 import json
 import logging
 import time
@@ -88,6 +89,8 @@ def default_payment_config() -> dict[str, Any]:
         "enabled": True,
         "stars_enabled": True,
         "razorpay_enabled": True,
+        "rzp_qr_enabled": True,
+        "rzp_link_enabled": True,
         "paypal_enabled": True,
     }
 
@@ -254,6 +257,202 @@ async def _paypal_get_access_token(config: Config) -> str:
             _PAYPAL_TOKEN_CACHE["expires_at"] = now + expires_in
             _PAYPAL_TOKEN_CACHE["client_id"] = cid
             return token
+
+
+def crop_clean_qr(raw_bytes: bytes) -> bytes:
+    """Crop the clean square UPI QR out of Razorpay's branded poster (CourseSellBot logic)."""
+    from PIL import Image
+
+    im = Image.open(io.BytesIO(raw_bytes))
+    w, h = im.size
+    gray = im.convert("L")
+    pixels = gray.load()
+
+    y_start = int(h * 0.20)
+    y_end = int(h * 0.70)
+    x_start = int(w * 0.08)
+    x_end = int(w * 0.92)
+
+    min_x, max_x, min_y, max_y = w, 0, h, 0
+    for y in range(y_start, y_end, 2):
+        for x in range(x_start, x_end, 2):
+            if pixels[x, y] < 50:
+                min_x = min(min_x, x)
+                max_x = max(max_x, x)
+                min_y = min(min_y, y)
+                max_y = max(max_y, y)
+
+    if min_x < max_x and min_y < max_y:
+        side = max(max_x - min_x, max_y - min_y)
+        cx = (min_x + max_x) // 2
+        cy = (min_y + max_y) // 2
+        pad = 28
+        box = (
+            max(0, cx - side // 2 - pad),
+            max(0, cy - side // 2 - pad),
+            min(w, cx + side // 2 + pad),
+            min(h, cy + side // 2 + pad),
+        )
+    else:
+        box = (int(w * 0.08), int(h * 0.22), int(w * 0.92), int(h * 0.68))
+
+    buf = io.BytesIO()
+    im.crop(box).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def download_qr_image_bytes(image_url: str, *, clean_only: bool = True) -> bytes:
+    """Download Razorpay QR image bytes and crop to clean QR square when enabled."""
+    if not image_url:
+        raise RuntimeError("Missing QR image URL")
+    timeout = aiohttp.ClientTimeout(total=20)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; StreamWebBot/1.0)",
+        "Accept": "image/*,*/*;q=0.8",
+    }
+    async with create_http_session(timeout=timeout, headers=headers) as session:
+        async with session.get(image_url) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                raise RuntimeError(f"QR download failed: {resp.status} {body[:200]}")
+            raw_bytes = await resp.read()
+    if clean_only:
+        try:
+            return crop_clean_qr(raw_bytes)
+        except Exception as exc:
+            logger.warning("Could not crop clean QR, falling back to full image: %s", exc)
+    return raw_bytes
+
+
+async def create_razorpay_upi_qr(
+    config: Config,
+    db: Database,
+    user_id: int,
+    first_name: str = "",
+    username: str = "",
+    plan: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Create a dynamic single-use Razorpay UPI QR Code (CourseSellBot flow) for the selected plan."""
+    if not is_razorpay_configured(config):
+        return None
+
+    chosen = plan or default_premium_plans(config)[0]
+    days = int(chosen["days"])
+    price_inr = int(chosen["price_inr"])
+    plan_id = str(chosen["plan_id"])
+    plan_label = str(chosen["label"])
+
+    pay_ref = f"QR_{uuid.uuid4().hex[:10].upper()}"
+    close_at = int(time.time() + PAYMENT_SESSION_TTL)
+    headers = {
+        "Authorization": _razorpay_auth_header(config),
+        "Content-Type": "application/json",
+    }
+    payload: dict[str, Any] = {
+        "type": "upi_qr",
+        "usage": "single_use",
+        "fixed_amount": True,
+        "payment_amount": price_inr * 100,
+        "close_by": close_at,
+        "description": f"{config.app_brand_name} {plan_label} ({days}d)"[:80],
+        "notes": {
+            "user_id": str(user_id),
+            "username": username or "",
+            "pay_ref": pay_ref,
+            "plan_id": plan_id,
+            "days": str(days),
+        },
+    }
+
+    try:
+        async with create_http_session(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.post("https://api.razorpay.com/v1/payments/qr_codes", json=payload, headers=headers) as resp:
+                body = await resp.text()
+                if resp.status >= 400 and "close_by" in body.lower():
+                    payload.pop("close_by", None)
+                    async with session.post("https://api.razorpay.com/v1/payments/qr_codes", json=payload, headers=headers) as retry_resp:
+                        body = await retry_resp.text()
+                        if retry_resp.status >= 400:
+                            logger.warning("Razorpay UPI-QR failed (%s): %s", retry_resp.status, body[:250])
+                            return None
+                elif resp.status >= 400:
+                    logger.warning("Razorpay UPI-QR failed (%s): %s", resp.status, body[:250])
+                    return None
+                data = json.loads(body)
+
+        qr_id = str(data.get("id") or "")
+        image_url = str(data.get("image_url") or "")
+        if not qr_id or not image_url:
+            logger.warning("Razorpay UPI-QR missing id/image_url: %s", data)
+            return None
+
+        qr_bytes = await download_qr_image_bytes(
+            image_url,
+            clean_only=bool(getattr(config, "razorpay_clean_qr_only", True)),
+        )
+        await db.create_payment_record({
+            "pay_ref": pay_ref,
+            "user_id": int(user_id),
+            "username": username or "",
+            "first_name": first_name or "",
+            "gateway": "razorpay_qr",
+            "gateway_ref": qr_id,
+            "plan_id": plan_id,
+            "plan_label": plan_label,
+            "amount": float(price_inr),
+            "currency": "INR",
+            "days": days,
+            "status": "pending",
+            "created_at": time.time(),
+            "metadata": {
+                "qr_code_id": qr_id,
+                "expires_at": time.time() + PAYMENT_SESSION_TTL,
+            },
+        })
+        return {
+            "pay_ref": pay_ref,
+            "qr_code_id": qr_id,
+            "image_url": image_url,
+            "qr_bytes": qr_bytes,
+            "plan": chosen,
+        }
+    except Exception as exc:
+        logger.warning("Razorpay UPI-QR error: %s", exc)
+        return None
+
+
+async def verify_razorpay_qr(config: Config, qr_code_id: str, expected_amount_inr: float = 0.0) -> dict[str, Any]:
+    """Check status of a Razorpay single-use UPI QR code."""
+    if not is_razorpay_configured(config) or not qr_code_id:
+        return {"paid": False, "status": "unavailable"}
+    try:
+        async with create_http_session(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get(
+                f"https://api.razorpay.com/v1/payments/qr_codes/{qr_code_id}",
+                headers={"Authorization": _razorpay_auth_header(config)},
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status >= 400:
+                    return {"paid": False, "status": f"http_{resp.status}"}
+                received = int(data.get("payments_amount_received") or 0)
+                payments_count = int(data.get("payments_count_received") or data.get("payments_count") or 0)
+                expected_paise = int(round(float(expected_amount_inr or 0.0) * 100))
+                paid = (received >= expected_paise and received > 0) if expected_paise > 0 else (payments_count > 0 and received > 0)
+                if not paid and payments_count > 0 and received > 0:
+                    paid = True
+                payments = data.get("payments") or []
+                payment_id = ""
+                if isinstance(payments, list) and payments:
+                    payment_id = str((payments[0] or {}).get("id") or "")
+                qr_status = str(data.get("status") or ("closed" if paid else "active")).lower()
+                return {
+                    "paid": paid,
+                    "status": "paid" if paid else qr_status,
+                    "payment_id": payment_id or f"rzp_qr_{qr_code_id}",
+                }
+    except Exception as exc:
+        logger.warning("Razorpay QR verify error (%s): %s", qr_code_id, exc)
+        return {"paid": False, "status": "error"}
 
 
 async def create_razorpay_link(
@@ -518,10 +717,18 @@ async def verify_and_fulfill_gateway_payment(
 
             gateway = str(rec.get("gateway") or "").lower()
             meta = rec.get("metadata") or {}
-            gateway_ref = str(rec.get("gateway_ref") or meta.get("paypal_order_id") or meta.get("payment_link_id") or "")
+            gateway_ref = str(
+                rec.get("gateway_ref")
+                or meta.get("qr_code_id")
+                or meta.get("paypal_order_id")
+                or meta.get("payment_link_id")
+                or ""
+            )
 
             if gateway == "paypal":
                 res = await verify_paypal_order(config, gateway_ref)
+            elif gateway in ("razorpay_qr", "razorpay_upiqr"):
+                res = await verify_razorpay_qr(config, gateway_ref, expected_amount_inr=float(rec.get("amount") or 0.0))
             elif gateway == "razorpay":
                 res = await verify_razorpay_link(config, gateway_ref)
             else:

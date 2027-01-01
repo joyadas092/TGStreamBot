@@ -5,3 +5,4 @@ motor>=3.3.0
 pymongo[srv]>=4.6.0
 python-dotenv>=1.0.0
 dnspython
+Pillow>=10.0.0
