@@ -2,12 +2,37 @@
   "use strict";
 
   const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+  const applyTgSafeAreas = () => {
+    if (!tg) return;
+    const inset = tg.safeAreaInset || {};
+    const cInset = tg.contentSafeAreaInset || {};
+    const top = Math.max(Number(inset.top || 0), Number(cInset.top || 0));
+    const right = Math.max(Number(inset.right || 0), Number(cInset.right || 0));
+    const bottom = Math.max(Number(inset.bottom || 0), Number(cInset.bottom || 0));
+    const left = Math.max(Number(inset.left || 0), Number(cInset.left || 0));
+    const root = document.documentElement.style;
+    root.setProperty("--safe-top", `${top}px`);
+    root.setProperty("--safe-right", `${right}px`);
+    root.setProperty("--safe-bottom", `${bottom}px`);
+    root.setProperty("--safe-left", `${left}px`);
+  };
+
   if (tg) {
     try {
       tg.ready();
       tg.expand();
+      if (typeof tg.disableVerticalSwipes === "function") tg.disableVerticalSwipes();
+      if (typeof tg.requestFullscreen === "function" && !tg.isFullscreen) {
+        tg.requestFullscreen();
+      }
       if (tg.setHeaderColor) tg.setHeaderColor("#0b0b0f");
       if (tg.setBackgroundColor) tg.setBackgroundColor("#0b0b0f");
+      applyTgSafeAreas();
+      if (typeof tg.onEvent === "function") {
+        tg.onEvent("safeAreaChanged", applyTgSafeAreas);
+        tg.onEvent("contentSafeAreaChanged", applyTgSafeAreas);
+        tg.onEvent("fullscreenChanged", applyTgSafeAreas);
+      }
     } catch (_) {}
   }
 
@@ -929,7 +954,14 @@
     window.addEventListener("popstate", () => handleRoute(location.pathname));
 
     if (tg && tg.BackButton) {
-      tg.BackButton.onClick(() => navigate("/"));
+      tg.BackButton.onClick(() => {
+        const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+        if (fsEl || stageMode !== "none") {
+          if (typeof window.__exitAllFullscreen === "function") window.__exitAllFullscreen();
+          return;
+        }
+        navigate("/");
+      });
     }
 
     $("brandLogo").addEventListener("click", (e) => {
@@ -1033,12 +1065,6 @@
       if (!active && screen.orientation && typeof screen.orientation.unlock === "function") {
         try { screen.orientation.unlock(); } catch (_) {}
       }
-      if (controlTgFs && tg) {
-        try {
-          if (active && typeof tg.requestFullscreen === "function") tg.requestFullscreen();
-          else if (!active && typeof tg.exitFullscreen === "function") tg.exitFullscreen();
-        } catch (_) {}
-      }
       updatePlayerAdCountdownUi();
     };
     window.__streamStageMode = setStageMode;
@@ -1054,6 +1080,7 @@
       }
       setStageMode("none");
     };
+    window.__exitAllFullscreen = exitAllFullscreen;
 
     const enterMobileLandscape = async () => {
       const container = $("playerFrameContainer");
