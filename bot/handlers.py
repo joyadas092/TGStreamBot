@@ -477,12 +477,14 @@ async def _handle_search_query(
     data = await tmdb.search_multi(clean_query, page=1)
     results = data.get("results") or []
     if not results:
-        await message.reply_text(
+        nf_msg = await message.reply_text(
             f"😔 No movies or series found for <b>{html.escape(clean_query)}</b>.\n"
             "Try checking the spelling or search inside the app!",
             parse_mode=ParseMode.HTML,
             quote=True,
         )
+        if nf_msg:
+            asyncio.create_task(_schedule_delete(nf_msg, 30, show_deleted_notice=False))
         return
 
     top = results[0]
