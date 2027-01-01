@@ -70,6 +70,7 @@ async def run() -> None:
         BotCommand("start", "Start bot & open StreamFlix"),
         BotCommand("search", "Search movies & web series"),
         BotCommand("premium", "Go Ad-Free (1m / 3m / 6m Plans)"),
+        BotCommand("status", "Check your plan & expiry status"),
         BotCommand("help", "How to use this bot"),
     ]
     admin_commands = public_commands + [

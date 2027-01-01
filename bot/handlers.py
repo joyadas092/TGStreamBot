@@ -16,6 +16,7 @@ import asyncio
 import html
 import io
 import logging
+import random
 import re
 import time
 import uuid
@@ -80,6 +81,17 @@ from core.tmdb import TMDBClient
 logger = logging.getLogger(__name__)
 
 # Short-lived in-memory cache mapping callback token -> (query_text, results_list, owner_user_id, expires_at)
+_START_PICS = (
+    "https://telegra.ph/file/7e56d907542396289fee4.jpg",
+    "https://telegra.ph/file/9aa8dd372f4739fe02d85.jpg",
+    "https://telegra.ph/file/adffc5ce502f5578e2806.jpg",
+    "https://telegra.ph/file/6937b60bc2617597b92fd.jpg",
+    "https://telegra.ph/file/09a7abaab340143f9c7e7.jpg",
+    "https://telegra.ph/file/5a82c4a59bd04d415af1c.jpg",
+    "https://telegra.ph/file/323986d3bd9c4c1b3cb26.jpg",
+    "https://telegra.ph/file/b8a82dcb89fb296f92ca0.jpg",
+    "https://telegra.ph/file/31adab039a85ed88e2806.jpg",
+)
 _SEARCH_RESULTS_CACHE: dict[str, tuple[str, list[dict[str, Any]], int | None, float]] = {}
 _IGNORE_PATTERNS = re.compile(r"^(hi|hii+|hello|hey|ok|okay|thanks?|thx|yo|hmm+|bye|gm|gn|help|yes|no|\W+)$", re.IGNORECASE)
 
@@ -309,10 +321,31 @@ async def _update_autodel_config(db: Database, config: Config, updates: dict[str
     return cur
 
 
-async def _schedule_delete(message: Message, delay: int) -> None:
+async def _schedule_delete(message: Message, delay: int, show_deleted_notice: bool = False) -> None:
     if delay <= 0:
         return
     await asyncio.sleep(delay)
+    notice = "🗑 <i>This query has been deleted. Send a movie or series name to search again!</i>"
+    if show_deleted_notice:
+        try:
+            if message.photo or message.video or message.document:
+                chat_id = message.chat.id
+                await message.delete()
+                await message._client.send_message(
+                    chat_id=chat_id,
+                    text=notice,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            else:
+                await message.edit_text(
+                    text=notice,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            return
+        except Exception:
+            pass
     try:
         await message.delete()
     except Exception:
@@ -401,9 +434,10 @@ async def _send_movie_card(
         )
 
     if sent and del_seconds > 0:
-        asyncio.create_task(_schedule_delete(sent, del_seconds))
+        # In PM: replace with no-thumbnail 'query deleted' notice. In Group: direct delete (no clutter).
+        asyncio.create_task(_schedule_delete(sent, del_seconds, show_deleted_notice=is_private))
         if not is_private and autodel.get("delete_user_query"):
-            asyncio.create_task(_schedule_delete(target_msg, del_seconds))
+            asyncio.create_task(_schedule_delete(target_msg, del_seconds, show_deleted_notice=False))
 
     return sent
 
@@ -544,9 +578,27 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             is_private=is_private,
             bot_username=bot_username,
         )
-        kb = InlineKeyboardMarkup([
-            [open_btn],
+        rows: list[list[InlineKeyboardButton]] = [[open_btn]]
+        if bot_username:
+            rows.append([
+                InlineKeyboardButton(
+                    "➕ Add Me To Your Group",
+                    url=f"https://t.me/{bot_username}?startgroup=true",
+                )
+            ])
+        rows.extend([
+            [
+                InlineKeyboardButton("📢 Official Channel", url="https://t.me/imoviesmagic"),
+                InlineKeyboardButton("🎬 Movie Updates", url="https://t.me/+cQxPLyBRxm0wNzM9"),
+            ],
+            [
+                InlineKeyboardButton("👥 Join Group", url="https://t.me/+t6AsfQHAiqM2NDM1"),
+                InlineKeyboardButton("🤖 Bot Updates Channel", url="https://t.me/botsxp"),
+            ],
         ])
+        if is_private:
+            rows.append([InlineKeyboardButton("👑 Go Premium (Ad-Free)", callback_data="prem:open")])
+        kb = InlineKeyboardMarkup(rows)
 
         name = html.escape(user.first_name) if user and user.first_name else "Friend"
         text = (
@@ -555,9 +607,19 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             "and I'll give you an Rating , Reviews and Stream options 🍿.\n\n"
             "<b>Commands:</b>\n"
             "• <code>/search &lt;name&gt;</code> — Search movies &amp; series\n"
+            "• <code>/premium</code> — Go Ad-Free\n"
             "• <code>/help</code> — How to use"
         )
-        await message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+        pic = random.choice(_START_PICS)
+        try:
+            await message.reply_photo(
+                photo=pic,
+                caption=text,
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            )
+        except RPCError:
+            await message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
     # ------------------------------------------------------------------
     # /help
@@ -714,6 +776,35 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             await db.upsert_user(message.from_user.id, message.from_user.first_name or "", message.from_user.username)
         await _send_premium_menu(client, message, config, db)
 
+    @app.on_message(filters.command("status"))
+    async def cmd_status(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user:
+            return
+        await db.upsert_user(user.id, user.first_name or "", user.username)
+        is_prem = await db.is_user_premium(user.id)
+        profile = await db.get_user_profile(user.id) or {}
+        if is_prem:
+            until_txt = format_expiry_ist(profile.get("premium_until"))
+            text = (
+                f"👑 <b>Account Status: PREMIUM</b>\n\n"
+                f"• <b>User ID:</b> <code>{user.id}</code>\n"
+                f"• <b>Ads:</b> Disabled (100% Ad-Free ✅)\n"
+                f"• <b>Valid Until:</b> <b>{until_txt}</b>"
+            )
+            await message.reply_text(text, parse_mode=ParseMode.HTML)
+        else:
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("👑 Upgrade to Premium", callback_data="prem:open")],
+            ])
+            text = (
+                f"⚪ <b>Account Status: FREE</b>\n\n"
+                f"• <b>User ID:</b> <code>{user.id}</code>\n"
+                f"• <b>Plan:</b> Free (with ads)\n\n"
+                "Upgrade anytime for 100% ad-free streaming!"
+            )
+            await message.reply_text(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
     @app.on_callback_query(filters.regex(r"^prem:"))
     async def cb_premium(client: Client, query: CallbackQuery) -> None:
         user = query.from_user
@@ -723,6 +814,11 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         pay_cfg = await get_payment_config(db)
         parts = query.data.split(":")
         action = parts[1] if len(parts) > 1 else ""
+
+        if action == "open":
+            await query.answer()
+            await _send_premium_menu(client, query.message, config, db, user=user)
+            return
 
         if action == "home":
             await query.answer()
@@ -1778,10 +1874,25 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     # ------------------------------------------------------------------
     # Plain text movie search (PM + Groups)
     # ------------------------------------------------------------------
-    @app.on_message(filters.text & ~filters.command(["start", "help", "search", "premium", "admin", "stats", "broadcast", "embed", "setembed", "setforce", "setadtimer", "setplan", "grantprem", "revokeprem"]))
+    @app.on_message(
+        filters.text
+        & ~filters.me
+        & ~filters.bot
+        & ~filters.command(["start", "help", "search", "premium", "status", "admin", "stats", "broadcast", "embed", "setembed", "setforce", "setadtimer", "setplan", "grantprem", "revokeprem"])
+    )
     async def on_text_search(client: Client, message: Message) -> None:
         if not message.text:
             return
+        # Double-guard: never reply to self, outgoing messages, or any other bot
+        if getattr(message, "outgoing", False):
+            return
+        sender = message.from_user
+        if sender:
+            if getattr(sender, "is_self", False) or getattr(sender, "is_bot", False):
+                return
+            bot_id = getattr(getattr(client, "me", None), "id", None)
+            if bot_id and int(sender.id) == int(bot_id):
+                return
         text = message.text.strip()
         if text.startswith("/") or len(text) < 2 or len(text) > 100:
             return
