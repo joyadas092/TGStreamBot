@@ -263,6 +263,40 @@ def _build_movie_keyboard(
     return InlineKeyboardMarkup(rows)
 
 
+# Auto-delete runtime settings (stored in MongoDB settings under "auto_delete_config")
+_AUTODEL_SETTINGS_KEY = "auto_delete_config"
+_AUTODEL_CHOICES = (0, 300, 600, 1800)  # OFF, 5m, 10m, 30m
+
+
+def _fmt_delay(seconds: int) -> str:
+    s = int(seconds or 0)
+    if s <= 0:
+        return "OFF"
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m"
+
+
+async def _get_autodel_config(db: Database, config: Config) -> dict[str, Any]:
+    default_grp = int(config.auto_delete_seconds or 0) or 300
+    defaults = {
+        "group_seconds": default_grp,
+        "pm_seconds": 0,
+        "delete_user_query": False,
+    }
+    stored = await db.get_setting(_AUTODEL_SETTINGS_KEY)
+    if not isinstance(stored, dict):
+        return defaults
+    return {**defaults, **stored}
+
+
+async def _update_autodel_config(db: Database, config: Config, updates: dict[str, Any]) -> dict[str, Any]:
+    cur = await _get_autodel_config(db, config)
+    cur.update(updates)
+    await db.set_setting(_AUTODEL_SETTINGS_KEY, cur)
+    return cur
+
+
 async def _schedule_delete(message: Message, delay: int) -> None:
     if delay <= 0:
         return
@@ -277,6 +311,7 @@ async def _send_movie_card(
     client: Client,
     target_msg: Message,
     config: Config,
+    db: Database,
     tmdb: TMDBClient,
     media_type: str,
     tmdb_id: int | str,
@@ -316,6 +351,11 @@ async def _send_movie_card(
         embed_available=embed_available,
     )
 
+    autodel = await _get_autodel_config(db, config)
+    del_seconds = int(autodel.get("pm_seconds") or 0) if is_private else int(autodel.get("group_seconds") or 0)
+    if del_seconds > 0:
+        caption += f"\n\n⏳ <i>Auto-deletes in {_fmt_delay(del_seconds)}</i>"
+
     poster = details.get("backdrop") or details.get("poster_lg") or details.get("poster")
 
     if edit_message:
@@ -348,8 +388,10 @@ async def _send_movie_card(
             quote=True,
         )
 
-    if sent and not is_private and config.auto_delete_seconds > 0:
-        asyncio.create_task(_schedule_delete(sent, config.auto_delete_seconds))
+    if sent and del_seconds > 0:
+        asyncio.create_task(_schedule_delete(sent, del_seconds))
+        if not is_private and autodel.get("delete_user_query"):
+            asyncio.create_task(_schedule_delete(target_msg, del_seconds))
 
     return sent
 
@@ -403,6 +445,7 @@ async def _handle_search_query(
         client=client,
         target_msg=message,
         config=config,
+        db=db,
         tmdb=tmdb,
         media_type=top["media_type"],
         tmdb_id=top["id"],
@@ -475,7 +518,7 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                         kb = await build_force_sub_keyboard(client, missing, retry_payload=payload[:45])
                         await message.reply_text(force_sub_text(user.first_name or "Friend"), reply_markup=kb)
                         return
-                await _send_movie_card(client, message, config, tmdb, parts[1], parts[2])
+                await _send_movie_card(client, message, config, db, tmdb, parts[1], parts[2])
                 return
 
         # Normal welcome — do NOT check force-sub on initial /start.
@@ -775,6 +818,9 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         inapp_state = f"ON (cap {format_capping_label(ads['inapp_capping'])})" if ads["inapp_enabled"] else "OFF"
         pay_state = "ON" if pay_cfg["enabled"] else "OFF"
         fsub_state = f"ON ({len(fsub.get('channels') or [])} ch)" if fsub.get("enabled", True) else "OFF"
+        autodel = await _get_autodel_config(db, config)
+        ad_grp = _fmt_delay(autodel.get("group_seconds", 0))
+        ad_pm = _fmt_delay(autodel.get("pm_seconds", 0))
         text = (
             f"🛠 <b>{html.escape(config.app_brand_name)} Admin Panel</b>\n\n"
             f"👥 <b>Total Users:</b> {users_count} • 👑 <b>Premium:</b> {prem_count}\n"
@@ -785,7 +831,8 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             f"   • Rewarded Interstitial: {rew_state}\n"
             f"   • In-App Interstitial: {inapp_state}\n"
             f"💳 <b>Payments:</b> {pay_state} ({config.premium_price_stars}⭐ / ₹{config.premium_price_inr})\n"
-            f"🔒 <b>Force Sub:</b> {fsub_state}\n\n"
+            f"🔒 <b>Force Sub:</b> {fsub_state}\n"
+            f"🗑 <b>Auto-Delete:</b> Group {ad_grp} • PM {ad_pm}\n\n"
             "<b>Commands:</b> <code>/stats</code> • <code>/broadcast</code> • <code>/embed</code> • <code>/setembed</code> • <code>/setforce</code> • <code>/grantprem</code> • <code>/revokeprem</code>"
         )
         kb = InlineKeyboardMarkup([
@@ -798,9 +845,34 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
                 InlineKeyboardButton("🔗 Embed URL", callback_data="adm:embed_menu"),
             ],
             [
+                InlineKeyboardButton("🗑 Auto-Delete", callback_data="adm:autodel"),
                 InlineKeyboardButton("🔄 Refresh", callback_data="adm:refresh"),
-                InlineKeyboardButton("📣 Broadcast", callback_data="adm:bc_help"),
             ],
+            [
+                InlineKeyboardButton("📣 Broadcast Guide", callback_data="adm:bc_help"),
+            ],
+        ])
+        return text, kb
+
+    async def _build_autodel_panel() -> tuple[str, InlineKeyboardMarkup]:
+        ad = await _get_autodel_config(db, config)
+        grp_lbl = _fmt_delay(ad.get("group_seconds", 0))
+        pm_lbl = _fmt_delay(ad.get("pm_seconds", 0))
+        uq_on = bool(ad.get("delete_user_query", False))
+        text = (
+            "🗑 <b>Auto-Delete Settings</b>\n\n"
+            f"• <b>Group Replies:</b> <b>{grp_lbl}</b>\n"
+            f"• <b>PM Replies:</b> <b>{pm_lbl}</b>\n"
+            f"• <b>Delete User Query (Group):</b> {'🟢 ON' if uq_on else '🔴 OFF'}\n\n"
+            "<i>Note: Bot needs 'Delete Messages' admin permission in groups to delete user queries.</i>"
+        )
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton(f"Group: {grp_lbl}", callback_data="adm:ad_grp"),
+                InlineKeyboardButton(f"PM: {pm_lbl}", callback_data="adm:ad_pm"),
+            ],
+            [InlineKeyboardButton(f"Delete User Query: {'ON ✅' if uq_on else 'OFF ❌'}", callback_data="adm:ad_uq")],
+            [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm:refresh")],
         ])
         return text, kb
 
@@ -991,6 +1063,28 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         elif action == "embed_menu":
             await query.answer()
             await _edit(*await _build_embed_panel())
+        elif action == "autodel":
+            await query.answer()
+            await _edit(*await _build_autodel_panel())
+        elif action == "ad_grp":
+            ad = await _get_autodel_config(db, config)
+            cur = int(ad.get("group_seconds", 0))
+            nxt = _AUTODEL_CHOICES[(_AUTODEL_CHOICES.index(cur) + 1) % len(_AUTODEL_CHOICES)] if cur in _AUTODEL_CHOICES else 300
+            await _update_autodel_config(db, config, {"group_seconds": nxt})
+            await query.answer(f"Group Auto-Delete: {_fmt_delay(nxt)}")
+            await _edit(*await _build_autodel_panel())
+        elif action == "ad_pm":
+            ad = await _get_autodel_config(db, config)
+            cur = int(ad.get("pm_seconds", 0))
+            nxt = _AUTODEL_CHOICES[(_AUTODEL_CHOICES.index(cur) + 1) % len(_AUTODEL_CHOICES)] if cur in _AUTODEL_CHOICES else 300
+            await _update_autodel_config(db, config, {"pm_seconds": nxt})
+            await query.answer(f"PM Auto-Delete: {_fmt_delay(nxt)}")
+            await _edit(*await _build_autodel_panel())
+        elif action == "ad_uq":
+            ad = await _get_autodel_config(db, config)
+            await _update_autodel_config(db, config, {"delete_user_query": not ad.get("delete_user_query", False)})
+            await query.answer("Toggled Delete User Query!")
+            await _edit(*await _build_autodel_panel())
         elif action == "check_embed":
             await query.answer("Checking embed URL...")
             res = await check_embed_url(tmdb.embed_base_url, config.embed_monitor_test_id)
@@ -1149,7 +1243,7 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         elif payload.startswith("watch_"):
             parts = payload.split("_")
             if len(parts) >= 3 and parts[1] in ("movie", "tv"):
-                await _send_movie_card(client, query.message, config, tmdb, parts[1], parts[2])
+                await _send_movie_card(client, query.message, config, db, tmdb, parts[1], parts[2])
         else:
             is_private = query.message.chat.type == ChatType.PRIVATE
             bot_username = getattr(client, "me", None).username if getattr(client, "me", None) else None
@@ -1174,6 +1268,11 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             await query.answer("Search expired — please search again.", show_alert=True)
             return
         _, results, owner_user_id, _ = entry
+        if owner_user_id is None:
+            reply_msg = getattr(query.message, "reply_to_message", None)
+            reply_user = getattr(reply_msg, "from_user", None)
+            if reply_user and getattr(reply_user, "id", None):
+                owner_user_id = int(reply_user.id)
         if owner_user_id is not None and query.from_user and query.from_user.id != owner_user_id:
             await query.answer("⛔ Only the user who requested this movie can switch results!", show_alert=True)
             return
@@ -1187,6 +1286,7 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             client=client,
             target_msg=query.message,
             config=config,
+            db=db,
             tmdb=tmdb,
             media_type=item["media_type"],
             tmdb_id=item["id"],

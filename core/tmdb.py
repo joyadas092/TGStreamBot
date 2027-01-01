@@ -28,6 +28,75 @@ IMG_BACKDROP_ORIG = "https://image.tmdb.org/t/p/original"
 
 _REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=12)
 
+_NOISE_WORDS_RE = re.compile(
+    r"\b("
+    r"pl(i|e)*(s|z+|ease|se|ese)|send|snd|giv(e)?|gib|me|bro|bruh|broh|helo|hello|find|"
+    r"movie(s)?|film(s)?|web\s*series|series|show(s)?|full|new|latest|print|link|file|"
+    r"download|watch|online|stream|dual\s*audio|multi\s*audio|audio|dubbed|dub|esub(s)?|"
+    r"eng\s*sub|sub(s)?|hdrip|webrip|web[\s\-]?dl|bluray|brrip|camrip|hdts|pre\s*dvd|"
+    r"hevc|x264|x265|10bit|aac|ddp?5\.1|"
+    r"360p|480p|720p|1080p|1440p|2160p|4k|hd|uhd|"
+    r"season\s*\d+|s\d{1,2}\s*e\d{1,2}|s\d{1,2}|ep\s*\d+|all\s*episodes?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_LANG_WORDS_RE = re.compile(
+    r"\b("
+    r"hindi|hin|tamil|tam|telugu|tel|malayalam|mal|kannada|kan|"
+    r"bengali|ben|marathi|mar|punjabi|pun|gujarati|guj|urdu|urd|"
+    r"english|eng|korean|kor|japanese|jap|chinese|chi|spanish|french|in"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def _extract_year(text: str) -> str | None:
+    m = _YEAR_RE.search(text or "")
+    return m.group(1) if m else None
+
+
+def clean_search_query(text: str, strip_languages: bool = False) -> str:
+    """Clean Telegram group movie requests (mirrors moviebotV10 logic)."""
+    s = re.sub(r"[\._\+\-\(\)\[\]]+", " ", (text or "").strip())
+    s = _NOISE_WORDS_RE.sub(" ", s)
+    if strip_languages:
+        s = _LANG_WORDS_RE.sub(" ", s)
+    # Remove standalone 4-digit year for TMDB text match (we score year separately)
+    s = _YEAR_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def build_query_candidates(raw_query: str) -> list[str]:
+    """Generate ordered TMDB search candidates from raw query."""
+    raw = re.sub(r"\s+", " ", (raw_query or "").strip())
+    if not raw:
+        return []
+    candidates: list[str] = []
+
+    def _add(q: str) -> None:
+        q = q.strip()
+        if len(q) >= 2 and q.lower() not in [c.lower() for c in candidates]:
+            candidates.append(q)
+
+    # 1. Cleaned keeping languages (preserves real titles like "Hindi Medium", "English Vinglish"!)
+    _add(clean_search_query(raw, strip_languages=False))
+    # 2. Cleaned without languages (fixes "Alias Rukmini hindi" -> "Alias Rukmini", "Leo tamil" -> "Leo")
+    _add(clean_search_query(raw, strip_languages=True))
+    # 3. Raw query itself
+    _add(raw)
+
+    # 4. If multi-word, try dropping the last word as a soft fallback (e.g. typos/extra tag)
+    base = candidates[0] if candidates else raw
+    parts = base.split()
+    if len(parts) >= 3:
+        _add(" ".join(parts[:-1]))
+
+    return candidates
+
 ISO_LANG_NAMES = {
     "en": "English",
     "hi": "Hindi",
@@ -322,27 +391,79 @@ class TMDBClient:
                 ttl=900,
             )
             raw_items = data.get("results", []) if data else []
+            if not raw_items and page == 1:
+                for cand in build_query_candidates(clean):
+                    if cand.lower() == clean.lower():
+                        continue
+                    data = await self._get(
+                        f"/search/{media_filter}",
+                        {"query": cand, "include_adult": "false", "page": 1},
+                        ttl=900,
+                    )
+                    raw_items = data.get("results", []) if data else []
+                    if raw_items:
+                        break
             results = [serialize_card(item, media_filter) for item in raw_items]
         else:
-            data = await self._get(
-                "/search/multi",
-                {"query": clean, "include_adult": "false", "page": page},
-                ttl=900,
-            )
-            raw_items = [
-                r for r in (data.get("results", []) if data else [])
-                if r.get("media_type") in ("movie", "tv")
-            ]
-            # Sort smartly by title similarity + popularity + Indian language boost
-            raw_items.sort(
-                key=lambda c: (
-                    _title_similarity(clean, c.get("title") or c.get("name") or "") * 100
-                    + min(25.0, float(c.get("popularity") or 0.0) / 8.0)
-                    + (12.0 if c.get("original_language") in INDIAN_LANG_CODES else 0.0)
-                    + (4.0 if "IN" in (c.get("origin_country") or []) else 0.0)
-                ),
-                reverse=True,
-            )
+            target_year = _extract_year(clean)
+            candidates = build_query_candidates(clean)
+            if not candidates:
+                candidates = [clean]
+
+            # Try cleaned candidates in priority order; keep exact-title match if raw had language noise
+            data = None
+            raw_items: list[dict[str, Any]] = []
+            matched_query = clean
+            for cand in candidates:
+                resp_data = await self._get(
+                    "/search/multi",
+                    {"query": cand, "include_adult": "false", "page": page},
+                    ttl=900,
+                )
+                found = [
+                    r for r in (resp_data.get("results", []) if resp_data else [])
+                    if r.get("media_type") in ("movie", "tv")
+                ]
+                if found:
+                    data = resp_data
+                    raw_items = found
+                    matched_query = cand
+                    break
+
+            # Fallback: try /search/movie & /search/tv separately if /search/multi returned empty
+            if not raw_items and page == 1:
+                best_cand = candidates[0]
+                for m_type in ("movie", "tv"):
+                    resp_data = await self._get(
+                        f"/search/{m_type}",
+                        {"query": best_cand, "include_adult": "false", "page": 1},
+                        ttl=900,
+                    )
+                    for item in (resp_data.get("results", []) if resp_data else []):
+                        item = dict(item)
+                        item["media_type"] = m_type
+                        raw_items.append(item)
+                if raw_items:
+                    matched_query = best_cand
+
+            # Sort smartly by title similarity + year match + popularity + Indian language boost
+            def _score(c: dict[str, Any]) -> float:
+                c_title = c.get("title") or c.get("name") or ""
+                c_orig = c.get("original_title") or c.get("original_name") or ""
+                sim = max(_title_similarity(matched_query, c_title), _title_similarity(matched_query, c_orig))
+                s = sim * 100.0
+                s += min(25.0, float(c.get("popularity") or 0.0) / 8.0)
+                if c.get("original_language") in INDIAN_LANG_CODES:
+                    s += 12.0
+                if "IN" in (c.get("origin_country") or []):
+                    s += 4.0
+                if target_year:
+                    c_date = c.get("release_date") or c.get("first_air_date") or ""
+                    if c_date.startswith(target_year):
+                        s += 25.0
+                return s
+
+            raw_items.sort(key=_score, reverse=True)
             results = [serialize_card(item) for item in raw_items]
 
         return {
