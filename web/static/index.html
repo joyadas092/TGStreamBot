@@ -168,7 +168,12 @@
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
           <span>Back</span>
         </button>
+        <div id="playerAdCountdownPill" class="player-ad-countdown hidden" title="Time remaining before next mid-roll ad">
+          <span class="ad-dot"></span>
+          <span id="playerAdCountdownText">Next ad in 05:00</span>
+        </div>
         <div class="player-top-actions">
+          <button class="btn btn-sm btn-secondary" id="playerRotateBtn" title="Rotate to Landscape">⟳ Rotate</button>
           <button class="btn btn-sm btn-secondary" id="playerFullscreenBtn">⛶ Fullscreen</button>
           <button class="btn btn-sm btn-secondary" id="playerTrailerBtn">Trailer</button>
           <button class="btn btn-sm btn-secondary" id="playerListBtn">+ My List</button>
@@ -179,6 +184,10 @@
       <div class="player-shell">
         <div id="playerFrameContainer" class="player-frame-container">
           <!-- Exact vegaplay embed format injected dynamically -->
+        </div>
+        <div id="fsAdCountdownPill" class="fs-ad-countdown hidden">
+          <span class="ad-dot"></span>
+          <span id="fsAdCountdownText">Next ad in 05:00</span>
         </div>
         <button id="exitPseudoFsBtn" class="exit-fs-btn hidden" aria-label="Exit Fullscreen">✕ Exit Fullscreen</button>
         <div id="playerError" class="player-error hidden">

@@ -39,8 +39,11 @@ from config import Config
 from core.ads_config import (
     INAPP_CAPPING_CHOICES,
     INAPP_FREQ_CHOICES,
+    PLAYER_FIRST_AD_CHOICES,
+    PLAYER_REPEAT_AD_CHOICES,
     REWARDED_MODES,
     REWARDED_MODE_LABELS,
+    format_ad_timer_label,
     format_capping_label,
     get_monetag_config,
     update_monetag_config,
@@ -56,12 +59,19 @@ from core.force_sub import (
     update_fsub_config,
 )
 from core.premium import (
+    PAYMENT_SESSION_TTL,
+    create_paypal_order,
     create_razorpay_link,
     format_expiry_ist,
+    format_usd,
     get_payment_config,
+    get_plan_by_id,
+    get_premium_plans,
+    is_paypal_configured,
     is_razorpay_configured,
     update_payment_config,
-    verify_razorpay_link,
+    update_premium_plan,
+    verify_and_fulfill_gateway_payment,
 )
 from core.tmdb import TMDBClient
 
@@ -575,8 +585,118 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         await _handle_search_query(client, message, query, config, db, tmdb)
 
     # ------------------------------------------------------------------
-    # /premium & Payments (69 Telegram Stars / ₹99 Razorpay per month)
+    # /premium & Multi-Plan Payments (1m / 3m / 6m — Stars, Razorpay, PayPal)
     # ------------------------------------------------------------------
+    _bg_pay_tasks: set[asyncio.Task[Any]] = set()
+
+    def _track_bg_task(coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        _bg_pay_tasks.add(task)
+        task.add_done_callback(_bg_pay_tasks.discard)
+
+    async def _delete_checkout_post(rec: dict[str, Any] | None) -> None:
+        meta = (rec or {}).get("metadata") or {}
+        cid, mid = meta.get("post_chat_id"), meta.get("post_message_id")
+        if cid and mid:
+            try:
+                await app.delete_messages(int(cid), int(mid))
+            except Exception:
+                pass
+
+    async def _notify_activation(rec: dict[str, Any], until_ts: float) -> None:
+        uid = int(rec["user_id"])
+        days = int(rec.get("days") or config.premium_days)
+        plan_lbl = str(rec.get("plan_label") or f"{days} Days")
+        gw = str(rec.get("gateway") or "payment").lower()
+        amt = float(rec.get("amount") or 0)
+        if gw == "paypal":
+            amt_str = f"${format_usd(amt)} USD (PayPal)"
+            gw_badge = f"PayPal ${format_usd(amt)}"
+        elif gw == "stars":
+            amt_str = f"{int(amt)} ⭐ Telegram Stars"
+            gw_badge = f"{int(amt)} Stars"
+        else:
+            amt_str = f"₹{int(amt)} (Razorpay UPI/Card)"
+            gw_badge = f"Razorpay ₹{int(amt)}"
+
+        msg_txt = (
+            f"🎉 <b>Welcome to {html.escape(config.app_brand_name)} Premium!</b>\n\n"
+            f"• <b>Plan:</b> {html.escape(plan_lbl)} ({days} Days Ad-Free)\n"
+            f"• <b>Paid:</b> {amt_str}\n"
+            f"• <b>Valid Until:</b> {format_expiry_ist(until_ts)}\n\n"
+            "All ads inside the Web App are now disabled for you! 🍿"
+        )
+        try:
+            await app.send_message(uid, msg_txt, parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
+        for adm_id in config.admins:
+            try:
+                await app.send_message(
+                    int(adm_id),
+                    f"💰 <b>New Premium Payment ({gw_badge} • {html.escape(plan_lbl)})</b>\n"
+                    f"User: <code>{uid}</code> (@{rec.get('username') or 'none'})\n"
+                    f"Ref: <code>{rec.get('pay_ref')}</code>",
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
+
+    def _start_gateway_poller_and_cleanup(pay_ref: str, chat_id: int, message_id: int) -> None:
+        async def _poll() -> None:
+            checks = max(1, PAYMENT_SESSION_TTL // 12)
+            for _ in range(checks):
+                await asyncio.sleep(12)
+                rec = await db.get_payment_record(pay_ref)
+                if not rec or rec.get("status") != "pending":
+                    return
+                res = await verify_and_fulfill_gateway_payment(config, db, pay_ref, ignore_expiry=True)
+                out = res.get("outcome")
+                if out == "paid":
+                    await _delete_checkout_post(res.get("record"))
+                    await _notify_activation(res["record"], float(res["until_ts"]))
+                    return
+                if out in ("already_paid", "duplicate", "cancelled", "not_found"):
+                    return
+            rec = await db.get_payment_record(pay_ref)
+            if rec and rec.get("status") == "pending":
+                await db.cancel_payment_record(pay_ref)
+                await _delete_checkout_post(rec)
+                try:
+                    await app.send_message(
+                        int(chat_id),
+                        "⌛ <b>Payment session expired (15 min).</b>\nTap /premium anytime to start a new checkout.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+
+        _track_bg_task(_poll())
+
+    def _build_plan_gateway_kb(plan: dict[str, Any], pay_cfg: dict[str, Any]) -> InlineKeyboardMarkup:
+        pid = plan["plan_id"]
+        rows: list[list[InlineKeyboardButton]] = []
+        if pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config):
+            rows.append([InlineKeyboardButton(
+                f"💳 Pay ₹{int(plan['price_inr'])} (UPI / GPay / Card)",
+                callback_data=f"prem:pay:rzp:{pid}",
+            )])
+        row_intl: list[InlineKeyboardButton] = []
+        if pay_cfg.get("paypal_enabled", True) and is_paypal_configured(config):
+            row_intl.append(InlineKeyboardButton(
+                f"🅿️ PayPal (${format_usd(plan['price_usd'])})",
+                callback_data=f"prem:pay:paypal:{pid}",
+            ))
+        if pay_cfg.get("stars_enabled", True):
+            row_intl.append(InlineKeyboardButton(
+                f"⭐ {int(plan['stars'])} Stars",
+                callback_data=f"prem:pay:stars:{pid}",
+            ))
+        if row_intl:
+            rows.append(row_intl)
+        rows.append([InlineKeyboardButton("🔙 Back to Plans", callback_data="prem:home")])
+        return InlineKeyboardMarkup(rows)
+
     @app.on_message(filters.command("premium"))
     async def cmd_premium(client: Client, message: Message) -> None:
         if message.from_user:
@@ -593,108 +713,223 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         parts = query.data.split(":")
         action = parts[1] if len(parts) > 1 else ""
 
-        if action == "stars":
-            if not pay_cfg.get("enabled", True) or not pay_cfg.get("stars_enabled", True):
-                await query.answer("Stars payment is currently disabled.", show_alert=True)
-                return
-            if LabeledPrice is None or not hasattr(client, "send_invoice"):
-                await query.answer("Stars checkout unavailable on this runtime.", show_alert=True)
-                return
-            pay_ref = f"STR_{uuid.uuid4().hex[:10].upper()}"
-            await db.create_payment_record({
-                "pay_ref": pay_ref,
-                "user_id": int(user.id),
-                "username": user.username or "",
-                "first_name": user.first_name or "",
-                "gateway": "stars",
-                "gateway_ref": pay_ref,
-                "amount": float(config.premium_price_stars),
-                "currency": "XTR",
-                "days": int(config.premium_days),
-                "status": "pending",
-                "created_at": time.time(),
-            })
-            await query.answer("Opening Stars checkout...")
-            try:
-                await client.send_invoice(
-                    chat_id=user.id,
-                    title=f"{config.app_brand_name} Premium ({config.premium_days} Days)",
-                    description=f"Unlock {config.premium_days} days of Ad-Free streaming inside {config.app_brand_name}!",
-                    payload=f"prem:{pay_ref}",
-                    currency="XTR",
-                    prices=[LabeledPrice(f"{config.premium_days} Days Premium", int(config.premium_price_stars))],
-                )
-            except Exception as exc:
-                logger.warning("Stars send_invoice failed: %s", exc)
-                await query.message.reply_text("❌ Could not open Telegram Stars checkout. Please try again.")
+        if action == "home":
+            await query.answer()
+            await _send_premium_menu(client, query.message, config, db, user=user, edit_message=True)
+            return
 
-        elif action == "rzp":
-            if not pay_cfg.get("enabled", True) or not pay_cfg.get("razorpay_enabled", True):
-                await query.answer("UPI/Card payment is currently disabled.", show_alert=True)
+        if action == "plan" and len(parts) >= 3:
+            if not pay_cfg.get("enabled", True):
+                await query.answer("Payments are temporarily paused by admin.", show_alert=True)
                 return
-            if not is_razorpay_configured(config):
-                await query.answer("Razorpay is not configured.", show_alert=True)
+            plan = await get_plan_by_id(db, config, parts[2], enabled_only=True)
+            if not plan:
+                await query.answer("This plan is currently unavailable.", show_alert=True)
                 return
-            await query.answer("Creating payment link...")
-            link = await create_razorpay_link(config, db, user.id, user.first_name or "", user.username or "")
-            if not link:
-                await query.message.reply_text("❌ Could not create Razorpay payment link right now. Please try again.")
+            kb = _build_plan_gateway_kb(plan, pay_cfg)
+            if len(kb.inline_keyboard) <= 1:
+                await query.answer("No payment gateway is enabled/configured right now.", show_alert=True)
                 return
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"💳 Pay ₹{config.premium_price_inr} (UPI / GPay / Card)", url=link["short_url"])],
-                [InlineKeyboardButton("🔄 I've Paid — Verify", callback_data=f"prem:rzp_chk:{link['pay_ref']}")],
-            ])
-            await query.message.reply_text(
-                f"👑 <b>{html.escape(config.app_brand_name)} Premium — ₹{config.premium_price_inr} / {config.premium_days} Days</b>\n\n"
-                "1️⃣ Tap <b>Pay ₹99</b> below to complete payment via UPI / GPay / PhonePe / Card.\n"
-                "2️⃣ After paying, tap <b>🔄 I've Paid — Verify</b> to activate instantly!\n\n"
-                f"🔖 Ref: <code>{link['pay_ref']}</code>",
-                reply_markup=kb,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
+            price_parts = []
+            if pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config):
+                price_parts.append(f"<b>₹{int(plan['price_inr'])}</b>")
+            if pay_cfg.get("stars_enabled", True):
+                price_parts.append(f"<b>{int(plan['stars'])} ⭐</b>")
+            if pay_cfg.get("paypal_enabled", True) and is_paypal_configured(config):
+                price_parts.append(f"<b>${format_usd(plan['price_usd'])} USD</b>")
+            txt = (
+                f"👑 <b>{html.escape(config.app_brand_name)} — {html.escape(plan['label'])} Plan</b>\n\n"
+                f"• <b>Duration:</b> {int(plan['days'])} Days Ad-Free\n"
+                f"• <b>Price:</b> {' / '.join(price_parts) or 'Select below'}\n\n"
+                "👇 <b>Choose your Payment Method:</b>"
             )
-
-        elif action == "rzp_chk" and len(parts) >= 3:
-            pay_ref = parts[2]
-            rec = await db.get_payment_record(pay_ref)
-            if not rec:
-                await query.answer("Payment record not found.", show_alert=True)
-                return
-            if rec.get("status") == "paid":
-                await query.answer("✅ Already activated!", show_alert=True)
-                return
-            res = await verify_razorpay_link(config, str(rec.get("gateway_ref") or ""))
-            if not res.get("paid"):
-                await query.answer(f"⏳ Payment not received yet (status: {res.get('status')}). Try again in a moment!", show_alert=True)
-                return
-            claimed = await db.claim_payment_record(pay_ref, str(res.get("payment_id") or pay_ref))
-            if not claimed:
-                await query.answer("✅ Already activated!", show_alert=True)
-                return
-            until_ts = await db.grant_premium(int(rec["user_id"]), int(rec.get("days") or config.premium_days), "razorpay", str(res.get("payment_id") or pay_ref))
-            await query.answer("🎉 Premium Activated!", show_alert=True)
-            msg = (
-                f"🎉 <b>Welcome to {html.escape(config.app_brand_name)} Premium!</b>\n\n"
-                f"• <b>Plan:</b> {rec.get('days', config.premium_days)} Days Ad-Free\n"
-                f"• <b>Amount:</b> ₹{int(rec.get('amount', config.premium_price_inr))}\n"
-                f"• <b>Valid Until:</b> {format_expiry_ist(until_ts)}\n\n"
-                "Enjoy 100% ad-free streaming! 🍿"
-            )
+            await query.answer()
             try:
-                await query.message.edit_text(msg, parse_mode=ParseMode.HTML)
+                await query.message.edit_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             except RPCError:
-                await query.message.reply_text(msg, parse_mode=ParseMode.HTML)
-            for adm_id in config.admins:
+                await query.message.reply_text(txt, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            return
+
+        # Support both new prem:pay:<gw>:<pid> and legacy prem:stars / prem:rzp buttons
+        gw = ""
+        pid = "1m"
+        if action == "pay" and len(parts) >= 4:
+            gw, pid = parts[2], parts[3]
+        elif action in ("stars", "rzp"):
+            gw, pid = action, "1m"
+
+        if gw in ("stars", "rzp", "paypal"):
+            if not pay_cfg.get("enabled", True):
+                await query.answer("Payments are currently disabled.", show_alert=True)
+                return
+            plan = await get_plan_by_id(db, config, pid, enabled_only=True)
+            if not plan:
+                await query.answer("This plan is unavailable.", show_alert=True)
+                return
+
+            if gw == "stars":
+                if not pay_cfg.get("stars_enabled", True):
+                    await query.answer("Stars payment is currently disabled.", show_alert=True)
+                    return
+                if LabeledPrice is None or not hasattr(client, "send_invoice"):
+                    await query.answer("Stars checkout unavailable on this runtime.", show_alert=True)
+                    return
+                stars_amt = int(plan["stars"])
+                days = int(plan["days"])
+                pay_ref = f"STR_{uuid.uuid4().hex[:10].upper()}"
+                await db.create_payment_record({
+                    "pay_ref": pay_ref,
+                    "user_id": int(user.id),
+                    "username": user.username or "",
+                    "first_name": user.first_name or "",
+                    "gateway": "stars",
+                    "gateway_ref": pay_ref,
+                    "plan_id": plan["plan_id"],
+                    "plan_label": plan["label"],
+                    "amount": float(stars_amt),
+                    "currency": "XTR",
+                    "days": days,
+                    "status": "pending",
+                    "created_at": time.time(),
+                })
+                await query.answer("Opening Stars checkout...")
                 try:
-                    await client.send_message(
-                        int(adm_id),
-                        f"💰 <b>New Premium Payment (Razorpay ₹{int(rec.get('amount', config.premium_price_inr))})</b>\n"
-                        f"User: <code>{rec['user_id']}</code> (@{rec.get('username') or 'none'})\n"
-                        f"Ref: <code>{pay_ref}</code>",
-                        parse_mode=ParseMode.HTML,
+                    await client.send_invoice(
+                        chat_id=user.id,
+                        title=f"{config.app_brand_name} {plan['label']} ({days} Days)",
+                        description=f"Unlock {days} days of Ad-Free streaming inside {config.app_brand_name}!",
+                        payload=f"prem:{pay_ref}",
+                        currency="XTR",
+                        prices=[LabeledPrice(f"{plan['label']} Premium", stars_amt)],
                     )
+                except Exception as exc:
+                    logger.warning("Stars send_invoice failed: %s", exc)
+                    await query.message.reply_text("❌ Could not open Telegram Stars checkout. Please try again.")
+                return
+
+            sup_line = f"\n💬 <b>Support:</b> @{config.support_username}" if config.support_username else ""
+
+            if gw == "rzp":
+                if not pay_cfg.get("razorpay_enabled", True):
+                    await query.answer("UPI/Card payment is currently disabled.", show_alert=True)
+                    return
+                if not is_razorpay_configured(config):
+                    await query.answer("Razorpay is not configured.", show_alert=True)
+                    return
+                await query.answer("Creating Razorpay link...")
+                link = await create_razorpay_link(config, db, user.id, user.first_name or "", user.username or "", plan=plan)
+                if not link:
+                    await query.message.reply_text("❌ Could not create Razorpay payment link right now. Please try again.")
+                    return
+                nav_rows: list[list[InlineKeyboardButton]] = [
+                    [InlineKeyboardButton(f"💳 Pay ₹{int(plan['price_inr'])} (UPI / GPay / Card)", url=link["short_url"])],
+                    [InlineKeyboardButton("🔄 I've Paid — Verify", callback_data=f"prem:chk:{link['pay_ref']}")],
+                ]
+                footer_row = [InlineKeyboardButton("❌ Cancel", callback_data=f"prem:cancel:{link['pay_ref']}")]
+                if config.support_username:
+                    footer_row.insert(0, InlineKeyboardButton("💬 Support", url=f"https://t.me/{config.support_username}"))
+                nav_rows.append(footer_row)
+                post = await query.message.reply_text(
+                    f"👑 <b>{html.escape(config.app_brand_name)} — {html.escape(plan['label'])} (₹{int(plan['price_inr'])})</b>\n\n"
+                    f"1️⃣ Tap <b>Pay ₹{int(plan['price_inr'])}</b> to pay via UPI / GPay / PhonePe / Card.\n"
+                    "2️⃣ Premium activates automatically (or tap <b>🔄 I've Paid — Verify</b>).\n\n"
+                    f"⏳ <i>Valid for 15 minutes.</i> • 🔖 Ref: <code>{link['pay_ref']}</code>{sup_line}",
+                    reply_markup=InlineKeyboardMarkup(nav_rows),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                await db.update_payment_metadata(link["pay_ref"], {"post_chat_id": post.chat.id, "post_message_id": post.id})
+                _start_gateway_poller_and_cleanup(link["pay_ref"], post.chat.id, post.id)
+                return
+
+            if gw == "paypal":
+                if not pay_cfg.get("paypal_enabled", True):
+                    await query.answer("PayPal payment is currently disabled.", show_alert=True)
+                    return
+                if not is_paypal_configured(config):
+                    await query.answer("PayPal is not configured.", show_alert=True)
+                    return
+                await query.answer("Creating PayPal checkout...")
+                wait_msg = await query.message.reply_text("⏳ <i>Generating PayPal checkout link... Please wait.</i>", parse_mode=ParseMode.HTML)
+                order = await create_paypal_order(config, db, user.id, user.first_name or "", user.username or "", plan=plan)
+                if not order:
+                    try:
+                        await wait_msg.edit_text("❌ Could not create PayPal order right now. Please try again.")
+                    except RPCError:
+                        pass
+                    return
+                usd_str = format_usd(plan["price_usd"])
+                nav_rows = [
+                    [InlineKeyboardButton(f"🅿️ Open PayPal to Pay (${usd_str} USD)", url=order["approve_url"])],
+                    [InlineKeyboardButton("🔄 I've Paid — Verify", callback_data=f"prem:chk:{order['pay_ref']}")],
+                ]
+                footer_row = [InlineKeyboardButton("❌ Cancel", callback_data=f"prem:cancel:{order['pay_ref']}")]
+                if config.support_username:
+                    footer_row.insert(0, InlineKeyboardButton("💬 Support", url=f"https://t.me/{config.support_username}"))
+                nav_rows.append(footer_row)
+                try:
+                    await wait_msg.delete()
                 except Exception:
                     pass
+                post = await query.message.reply_text(
+                    f"🅿️ <b>Pay with PayPal — {html.escape(config.app_brand_name)} {html.escape(plan['label'])}</b>\n\n"
+                    f"• <b>Plan:</b> {html.escape(plan['label'])} ({int(plan['days'])} Days)\n"
+                    f"• <b>Amount:</b> <code>${usd_str} USD</code>\n"
+                    f"• <b>Ref:</b> <code>{order['pay_ref']}</code>\n\n"
+                    "1️⃣ Tap <b>🅿️ Open PayPal to Pay</b> and approve in browser.\n"
+                    "2️⃣ Premium activates automatically (or tap <b>🔄 I've Paid — Verify</b>).\n\n"
+                    f"⏳ <i>Valid for 15 minutes.</i>{sup_line}",
+                    reply_markup=InlineKeyboardMarkup(nav_rows),
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+                await db.update_payment_metadata(order["pay_ref"], {"post_chat_id": post.chat.id, "post_message_id": post.id})
+                _start_gateway_poller_and_cleanup(order["pay_ref"], post.chat.id, post.id)
+                return
+
+        elif action in ("chk", "rzp_chk") and len(parts) >= 3:
+            pay_ref = parts[2].strip()
+            res = await verify_and_fulfill_gateway_payment(config, db, pay_ref)
+            out = res.get("outcome")
+            if out == "not_found":
+                await query.answer("Payment record not found.", show_alert=True)
+            elif out == "in_flight":
+                await query.answer("⏳ Verification already in progress...", show_alert=True)
+            elif out in ("already_paid", "duplicate"):
+                await _delete_checkout_post(res.get("record"))
+                await query.answer("✅ Payment already confirmed!", show_alert=True)
+            elif out == "cancelled":
+                await query.answer("Payment session was cancelled.", show_alert=True)
+            elif out == "expired":
+                await _delete_checkout_post(res.get("record"))
+                await query.answer("⌛ Payment session expired. Run /premium again.", show_alert=True)
+            elif out == "paid":
+                await _delete_checkout_post(res.get("record"))
+                await query.answer("🎉 Premium Activated!", show_alert=True)
+                await _notify_activation(res["record"], float(res["until_ts"]))
+            else:
+                await query.answer(
+                    f"⏳ Payment not received yet (status: {res.get('status', 'pending')}). Complete payment & retry!",
+                    show_alert=True,
+                )
+            return
+
+        elif action == "cancel" and len(parts) >= 3:
+            pay_ref = parts[2].strip()
+            rec = await db.get_payment_record(pay_ref)
+            if not rec:
+                await query.answer("Session not found.", show_alert=True)
+                return
+            if int(rec.get("user_id") or 0) != int(user.id):
+                await query.answer("Not your checkout session.", show_alert=True)
+                return
+            await db.cancel_payment_record(pay_ref)
+            await query.answer("Checkout cancelled.")
+            try:
+                await query.message.edit_text("❌ Payment cancelled. Use /premium anytime to subscribe.")
+            except RPCError:
+                pass
+            return
 
     @app.on_pre_checkout_query()
     async def on_pre_checkout(client: Client, pre_checkout_query) -> None:
@@ -721,26 +956,19 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         claimed = await db.claim_payment_record(pay_ref, charge_id)
         if not claimed:
             return
-        until_ts = await db.grant_premium(user.id, config.premium_days, "stars", charge_id)
-        await message.reply_text(
-            f"🎉 <b>Welcome to {html.escape(config.app_brand_name)} Premium!</b>\n\n"
-            f"• <b>Plan:</b> {config.premium_days} Days Ad-Free\n"
-            f"• <b>Paid:</b> {config.premium_price_stars} ⭐ Telegram Stars\n"
-            f"• <b>Valid Until:</b> {format_expiry_ist(until_ts)}\n\n"
-            "All ads inside the Web App are now disabled for you! 🍿",
-            parse_mode=ParseMode.HTML,
-        )
-        for adm_id in config.admins:
-            try:
-                await client.send_message(
-                    int(adm_id),
-                    f"⭐ <b>New Premium Payment ({config.premium_price_stars} Stars)</b>\n"
-                    f"User: <code>{user.id}</code> (@{user.username or 'none'})\n"
-                    f"Ref: <code>{pay_ref}</code>",
-                    parse_mode=ParseMode.HTML,
-                )
-            except Exception:
-                pass
+        rec = await db.get_payment_record(pay_ref) or {}
+        plan_days = int(rec.get("days") or config.premium_days)
+        until_ts = await db.grant_premium(user.id, plan_days, "stars", charge_id)
+        rec_full = {
+            **rec,
+            "pay_ref": pay_ref,
+            "user_id": int(user.id),
+            "username": user.username or rec.get("username") or "",
+            "gateway": "stars",
+            "days": plan_days,
+            "amount": rec.get("amount") or config.premium_price_stars,
+        }
+        await _notify_activation(rec_full, until_ts)
 
     # ------------------------------------------------------------------
     # Admin: /admin, /stats, /broadcast, /embed, /setembed, /grantprem
@@ -783,6 +1011,73 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             db._users_mem[target_uid]["premium_until"] = 0
         await message.reply_text(f"✅ Revoked Premium from <code>{target_uid}</code>.", parse_mode=ParseMode.HTML)
 
+    @app.on_message(filters.command("setplan"))
+    async def cmd_setplan(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user or user.id not in config.admins:
+            return
+        args = message.command[1:] if message.command and len(message.command) > 1 else []
+        if len(args) < 4 or args[0].lower() not in ("1m", "3m", "6m"):
+            await message.reply_text(
+                "Usage: <code>/setplan &lt;1m|3m|6m&gt; &lt;inr&gt; &lt;stars&gt; &lt;usd&gt; [days]</code>\n"
+                "Example: <code>/setplan 1m 99 69 2.0 30</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        pid = args[0].lower()
+        try:
+            updates: dict[str, Any] = {
+                "price_inr": max(1, int(args[1])),
+                "stars": max(1, int(args[2])),
+                "price_usd": max(0.5, float(args[3])),
+            }
+            if len(args) >= 5:
+                updates["days"] = max(1, int(args[4]))
+        except ValueError:
+            await message.reply_text("❌ Invalid numbers. Example: <code>/setplan 3m 249 179 5.0 90</code>", parse_mode=ParseMode.HTML)
+            return
+        updated = await update_premium_plan(db, config, pid, updates)
+        if not updated:
+            await message.reply_text("❌ Plan not found.")
+            return
+        await message.reply_text(
+            f"✅ <b>Plan {html.escape(updated['label'])} Updated!</b>\n"
+            f"• <b>Days:</b> {int(updated['days'])}\n"
+            f"• <b>Price:</b> ₹{int(updated['price_inr'])} | {int(updated['stars'])} ⭐ | ${format_usd(updated['price_usd'])} USD",
+            parse_mode=ParseMode.HTML,
+        )
+
+    @app.on_message(filters.command("setadtimer"))
+    async def cmd_setadtimer(client: Client, message: Message) -> None:
+        user = message.from_user
+        if not user or user.id not in config.admins:
+            return
+        args = message.command[1:] if message.command and len(message.command) > 1 else []
+        if len(args) < 2:
+            await message.reply_text(
+                "Usage: <code>/setadtimer &lt;first_min&gt; &lt;repeat_min&gt;</code>\n"
+                "Example: <code>/setadtimer 5 15</code> (1st ad 5m after opening player, repeat every 15m)",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        try:
+            first_sec = max(30, int(round(float(args[0]) * 60)))
+            repeat_sec = max(60, int(round(float(args[1]) * 60)))
+        except ValueError:
+            await message.reply_text("❌ Invalid numbers. Example: <code>/setadtimer 5 15</code>", parse_mode=ParseMode.HTML)
+            return
+        await update_monetag_config(db, config, {
+            "player_timer_enabled": True,
+            "player_first_ad_seconds": first_sec,
+            "player_repeat_ad_seconds": repeat_sec,
+        })
+        await message.reply_text(
+            "✅ <b>Player Ad Timer Updated!</b>\n"
+            f"• <b>1st Ad After Video Opens:</b> {format_ad_timer_label(first_sec)}\n"
+            f"• <b>Repeat Interval:</b> {format_ad_timer_label(repeat_sec)}",
+            parse_mode=ParseMode.HTML,
+        )
+
     @app.on_message(filters.command("setforce"))
     async def cmd_setforce(client: Client, message: Message) -> None:
         user = message.from_user
@@ -815,6 +1110,10 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         mongo_status = "Connected" if db.is_mongo_connected else "In-Memory Fallback"
         ads_state = "ON" if ads["enabled"] else "OFF"
         rew_state = f"ON ({REWARDED_MODE_LABELS.get(ads['rewarded_mode'], ads['rewarded_mode'])})" if ads["rewarded_enabled"] else "OFF"
+        pt_on = bool(ads.get("player_timer_enabled", True))
+        pt_first = format_ad_timer_label(int(ads.get("player_first_ad_seconds") or 300))
+        pt_rep = format_ad_timer_label(int(ads.get("player_repeat_ad_seconds") or 900))
+        pt_state = f"ON ({pt_first} → {pt_rep})" if pt_on else "OFF"
         inapp_state = f"ON (cap {format_capping_label(ads['inapp_capping'])})" if ads["inapp_enabled"] else "OFF"
         pay_state = "ON" if pay_cfg["enabled"] else "OFF"
         fsub_state = f"ON ({len(fsub.get('channels') or [])} ch)" if fsub.get("enabled", True) else "OFF"
@@ -828,12 +1127,13 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             f"⚡ <b>TMDB Cache:</b> {cache['entries']} entries\n"
             f"🔗 <b>Embed URL:</b> <code>{html.escape(tmdb.embed_base_url)}</code>\n\n"
             f"📢 <b>Monetag Ads:</b> {ads_state}\n"
-            f"   • Rewarded Interstitial: {rew_state}\n"
+            f"   • Play Gate (Rewarded): {rew_state}\n"
+            f"   • Player Watch Timer: {pt_state}\n"
             f"   • In-App Interstitial: {inapp_state}\n"
-            f"💳 <b>Payments:</b> {pay_state} ({config.premium_price_stars}⭐ / ₹{config.premium_price_inr})\n"
+            f"💳 <b>Payments:</b> {pay_state} ({config.premium_price_stars}⭐ / ₹{config.premium_price_inr} / ${format_usd(config.premium_price_usd)} • 1m/3m/6m)\n"
             f"🔒 <b>Force Sub:</b> {fsub_state}\n"
             f"🗑 <b>Auto-Delete:</b> Group {ad_grp} • PM {ad_pm}\n\n"
-            "<b>Commands:</b> <code>/stats</code> • <code>/broadcast</code> • <code>/embed</code> • <code>/setembed</code> • <code>/setforce</code> • <code>/grantprem</code> • <code>/revokeprem</code>"
+            "<b>Commands:</b> <code>/stats</code> • <code>/broadcast</code> • <code>/embed</code> • <code>/setembed</code> • <code>/setforce</code> • <code>/setadtimer</code> • <code>/setplan</code> • <code>/grantprem</code> • <code>/revokeprem</code>"
         )
         kb = InlineKeyboardMarkup([
             [
@@ -913,55 +1213,93 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         ads = await get_monetag_config(db, config)
         mode_lbl = REWARDED_MODE_LABELS.get(ads["rewarded_mode"], ads["rewarded_mode"])
         cap_lbl = format_capping_label(ads["inapp_capping"])
+        pt_on = bool(ads.get("player_timer_enabled", True))
+        first_lbl = format_ad_timer_label(int(ads.get("player_first_ad_seconds") or 300))
+        rep_lbl = format_ad_timer_label(int(ads.get("player_repeat_ad_seconds") or 900))
         text = (
             "📢 <b>Monetag Ads Settings (Telegram Mini App)</b>\n\n"
             f"• <b>Zone ID:</b> <code>{html.escape(str(ads['zone_id']))}</code>\n"
             f"• <b>Master Ads:</b> {'🟢 ON' if ads['enabled'] else '🔴 OFF'}\n"
-            f"• <b>Rewarded Interstitial:</b> {'🟢 ON' if ads['rewarded_enabled'] else '🔴 OFF'}\n"
-            f"• <b>Rewarded Frequency:</b> <b>{mode_lbl}</b>\n"
-            f"• <b>In-App Interstitial:</b> {'🟢 ON' if ads['inapp_enabled'] else '🔴 OFF'}\n"
-            f"• <b>In-App Cap / Freq:</b> {ads['inapp_frequency']} ads / {cap_lbl}\n\n"
+            f"• <b>Play Gate (Rewarded):</b> {'🟢 ON' if ads['rewarded_enabled'] else '🔴 OFF'} (<b>{mode_lbl}</b>)\n"
+            f"• <b>Player Watch Timer:</b> {'🟢 ON' if pt_on else '🔴 OFF'}\n"
+            f"   ↳ <b>1st Ad After Open:</b> <b>{first_lbl}</b> • <b>Repeat:</b> <b>{rep_lbl}</b>\n"
+            f"• <b>Legacy In-App SDK:</b> {'🟢 ON' if ads['inapp_enabled'] else '🔴 OFF'} ({ads['inapp_frequency']} ads / {cap_lbl})\n\n"
+            "<i>Custom timer:</i> <code>/setadtimer &lt;first_min&gt; &lt;repeat_min&gt;</code>\n"
             "<i>Note: Rewarded Popup is permanently disabled. Premium users skip all ads.</i>"
         )
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"Master Ads: {'ON ✅' if ads['enabled'] else 'OFF ❌'}", callback_data="adm:ads_master")],
             [
-                InlineKeyboardButton(f"Rewarded: {'ON ✅' if ads['rewarded_enabled'] else 'OFF ❌'}", callback_data="adm:ads_rew"),
-                InlineKeyboardButton(f"Mode: {mode_lbl}", callback_data="adm:ads_rew_mode"),
+                InlineKeyboardButton(f"Play Gate: {'ON ✅' if ads['rewarded_enabled'] else 'OFF ❌'}", callback_data="adm:ads_rew"),
+                InlineKeyboardButton(f"Gate Mode: {mode_lbl}", callback_data="adm:ads_rew_mode"),
             ],
             [
-                InlineKeyboardButton(f"In-App: {'ON ✅' if ads['inapp_enabled'] else 'OFF ❌'}", callback_data="adm:ads_inapp"),
-                InlineKeyboardButton(f"Cap: {cap_lbl}", callback_data="adm:ads_cap"),
+                InlineKeyboardButton(f"Player Timer: {'ON ✅' if pt_on else 'OFF ❌'}", callback_data="adm:ads_ptimer"),
+                InlineKeyboardButton(f"1st Ad: {first_lbl}", callback_data="adm:ads_pfirst"),
             ],
             [
-                InlineKeyboardButton(f"In-App Freq: {ads['inapp_frequency']}/cap", callback_data="adm:ads_freq"),
-                InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm:refresh"),
+                InlineKeyboardButton(f"Repeat: {rep_lbl}", callback_data="adm:ads_prepeat"),
+                InlineKeyboardButton(f"In-App SDK: {'ON ✅' if ads['inapp_enabled'] else 'OFF ❌'}", callback_data="adm:ads_inapp"),
             ],
+            [
+                InlineKeyboardButton(f"Cap: {cap_lbl} ({ads['inapp_frequency']}/cap)", callback_data="adm:ads_cap"),
+                InlineKeyboardButton(f"Freq: {ads['inapp_frequency']}", callback_data="adm:ads_freq"),
+            ],
+            [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm:refresh")],
         ])
         return text, kb
 
     async def _build_pay_panel() -> tuple[str, InlineKeyboardMarkup]:
         pay_cfg = await get_payment_config(db)
+        plans = await get_premium_plans(db, config, enabled_only=False)
         prem_count = await db.count_premium_users()
+        plan_lines = "\n".join(
+            f"   {'🟢' if p.get('enabled', True) else '🔴'} <b>{html.escape(p['label'])} ({int(p['days'])}d):</b> "
+            f"₹{int(p['price_inr'])} | {int(p['stars'])}⭐ | ${format_usd(p['price_usd'])}"
+            for p in plans
+        )
+        pp_on = pay_cfg.get("paypal_enabled", True)
         text = (
             "💳 <b>Premium Payment Settings</b>\n\n"
-            f"• <b>Plan Price:</b> {config.premium_price_stars} ⭐ or ₹{config.premium_price_inr} / {config.premium_days} Days\n"
             f"• <b>Active Premium Users:</b> {prem_count}\n"
             f"• <b>Payments Master:</b> {'🟢 ON' if pay_cfg['enabled'] else '🔴 OFF'}\n"
             f"• <b>Telegram Stars (XTR):</b> {'🟢 ON' if pay_cfg['stars_enabled'] else '🔴 OFF'}\n"
-            f"• <b>Razorpay (UPI/Card):</b> {'🟢 ON' if pay_cfg['razorpay_enabled'] else '🔴 OFF'}\n"
-            f"• <b>Razorpay Keys:</b> {'Configured ✅' if is_razorpay_configured(config) else 'Missing ❌'}\n\n"
+            f"• <b>Razorpay (UPI/Card):</b> {'🟢 ON' if pay_cfg['razorpay_enabled'] else '🔴 OFF'} ({'Keys ✅' if is_razorpay_configured(config) else 'Keys ❌'})\n"
+            f"• <b>PayPal (USD):</b> {'🟢 ON' if pp_on else '🔴 OFF'} ({'Keys ✅' if is_paypal_configured(config) else 'Keys ❌'})\n\n"
+            f"<b>Plans:</b>\n{plan_lines}\n\n"
             "Manual grant: <code>/grantprem &lt;user_id&gt; [days]</code>"
         )
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton(f"Payments: {'ON ✅' if pay_cfg['enabled'] else 'OFF ❌'}", callback_data="adm:pay_master")],
             [
-                InlineKeyboardButton(f"Stars (69★): {'ON ✅' if pay_cfg['stars_enabled'] else 'OFF ❌'}", callback_data="adm:pay_stars"),
-                InlineKeyboardButton(f"Razorpay (₹99): {'ON ✅' if pay_cfg['razorpay_enabled'] else 'OFF ❌'}", callback_data="adm:pay_rzp"),
+                InlineKeyboardButton(f"Stars: {'ON ✅' if pay_cfg['stars_enabled'] else 'OFF ❌'}", callback_data="adm:pay_stars"),
+                InlineKeyboardButton(f"Razorpay: {'ON ✅' if pay_cfg['razorpay_enabled'] else 'OFF ❌'}", callback_data="adm:pay_rzp"),
+            ],
+            [
+                InlineKeyboardButton(f"PayPal: {'ON ✅' if pp_on else 'OFF ❌'}", callback_data="adm:pay_paypal"),
+                InlineKeyboardButton("📋 Manage Plans (1m/3m/6m)", callback_data="adm:pay_plans"),
             ],
             [InlineKeyboardButton("⬅️ Back to Admin", callback_data="adm:refresh")],
         ])
         return text, kb
+
+    async def _build_plans_panel() -> tuple[str, InlineKeyboardMarkup]:
+        plans = await get_premium_plans(db, config, enabled_only=False)
+        lines = ["📋 <b>Manage Premium Plans (1m / 3m / 6m)</b>\n"]
+        btns: list[list[InlineKeyboardButton]] = []
+        for p in plans:
+            st = "🟢 ON" if p.get("enabled", True) else "🔴 OFF"
+            lines.append(
+                f"• <b>{html.escape(p['label'])}</b> (<code>{p['plan_id']}</code>, {int(p['days'])}d) — {st}\n"
+                f"  ₹{int(p['price_inr'])} | {int(p['stars'])}⭐ | ${format_usd(p['price_usd'])} USD"
+            )
+            btns.append([InlineKeyboardButton(
+                f"{p['label']}: {'ON ✅' if p.get('enabled', True) else 'OFF ❌'}",
+                callback_data=f"adm:plan_toggle:{p['plan_id']}",
+            )])
+        lines.append("\nEdit pricing live:\n<code>/setplan 1m 99 69 2.0 30</code>")
+        btns.append([InlineKeyboardButton("⬅️ Back to Payments", callback_data="adm:pay")])
+        return "\n".join(lines), InlineKeyboardMarkup(btns)
 
     @app.on_message(filters.command("admin"))
     async def cmd_admin(client: Client, message: Message) -> None:
@@ -1009,6 +1347,27 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             await update_monetag_config(db, config, {"rewarded_mode": nxt})
             await query.answer(f"Mode: {REWARDED_MODE_LABELS[nxt]}")
             await _edit(*await _build_ads_panel())
+        elif action == "ads_ptimer":
+            ads = await get_monetag_config(db, config)
+            await update_monetag_config(db, config, {"player_timer_enabled": not bool(ads.get("player_timer_enabled", True))})
+            await query.answer("Toggled Player Watch Timer!")
+            await _edit(*await _build_ads_panel())
+        elif action == "ads_pfirst":
+            ads = await get_monetag_config(db, config)
+            cur = int(ads.get("player_first_ad_seconds") or 300)
+            idx = min(range(len(PLAYER_FIRST_AD_CHOICES)), key=lambda i: abs(PLAYER_FIRST_AD_CHOICES[i] - cur))
+            nxt = PLAYER_FIRST_AD_CHOICES[(idx + 1) % len(PLAYER_FIRST_AD_CHOICES)]
+            await update_monetag_config(db, config, {"player_first_ad_seconds": nxt})
+            await query.answer(f"1st Ad: {format_ad_timer_label(nxt)}")
+            await _edit(*await _build_ads_panel())
+        elif action == "ads_prepeat":
+            ads = await get_monetag_config(db, config)
+            cur = int(ads.get("player_repeat_ad_seconds") or 900)
+            idx = min(range(len(PLAYER_REPEAT_AD_CHOICES)), key=lambda i: abs(PLAYER_REPEAT_AD_CHOICES[i] - cur))
+            nxt = PLAYER_REPEAT_AD_CHOICES[(idx + 1) % len(PLAYER_REPEAT_AD_CHOICES)]
+            await update_monetag_config(db, config, {"player_repeat_ad_seconds": nxt})
+            await query.answer(f"Repeat: {format_ad_timer_label(nxt)}")
+            await _edit(*await _build_ads_panel())
         elif action == "ads_inapp":
             ads = await get_monetag_config(db, config)
             await update_monetag_config(db, config, {"inapp_enabled": not ads["inapp_enabled"]})
@@ -1047,6 +1406,23 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             await update_payment_config(db, {"razorpay_enabled": not pc["razorpay_enabled"]})
             await query.answer("Toggled Razorpay!")
             await _edit(*await _build_pay_panel())
+        elif action == "pay_paypal":
+            pc = await get_payment_config(db)
+            await update_payment_config(db, {"paypal_enabled": not pc.get("paypal_enabled", True)})
+            await query.answer("Toggled PayPal!")
+            await _edit(*await _build_pay_panel())
+        elif action == "pay_plans":
+            await query.answer()
+            await _edit(*await _build_plans_panel())
+        elif action.startswith("plan_toggle:"):
+            pid = action.split(":", 1)[1].strip()
+            pl = await get_plan_by_id(db, config, pid, enabled_only=False)
+            if not pl:
+                await query.answer("Plan not found.", show_alert=True)
+                return
+            await update_premium_plan(db, config, pid, {"enabled": not pl.get("enabled", True)})
+            await query.answer(f"Toggled {pl['label']}!")
+            await _edit(*await _build_plans_panel())
         elif action == "fsub":
             await query.answer()
             await _edit(*await _build_fsub_panel())
@@ -1320,7 +1696,7 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     # ------------------------------------------------------------------
     # Plain text movie search (PM + Groups)
     # ------------------------------------------------------------------
-    @app.on_message(filters.text & ~filters.command(["start", "help", "search", "premium", "admin", "stats", "broadcast", "embed", "setembed", "setforce", "grantprem", "revokeprem"]))
+    @app.on_message(filters.text & ~filters.command(["start", "help", "search", "premium", "admin", "stats", "broadcast", "embed", "setembed", "setforce", "setadtimer", "setplan", "grantprem", "revokeprem"]))
     async def on_text_search(client: Client, message: Message) -> None:
         if not message.text:
             return
@@ -1335,13 +1711,22 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         await _handle_search_query(client, message, text, config, db, tmdb)
 
 
-async def _send_premium_menu(client: Client, message: Message, config: Config, db: Database) -> None:
-    user = message.from_user
-    if not user:
+async def _send_premium_menu(
+    client: Client,
+    message: Message,
+    config: Config,
+    db: Database,
+    *,
+    user: Any = None,
+    edit_message: bool = False,
+) -> None:
+    actor = user or message.from_user
+    if not actor:
         return
     pay_cfg = await get_payment_config(db)
-    is_prem = await db.is_user_premium(user.id)
-    profile = await db.get_user_profile(user.id) or {}
+    plans = await get_premium_plans(db, config, enabled_only=True)
+    is_prem = await db.is_user_premium(actor.id)
+    profile = await db.get_user_profile(actor.id) or {}
     until_txt = format_expiry_ist(profile.get("premium_until")) if is_prem else "Not Active"
 
     lines = [
@@ -1351,25 +1736,50 @@ async def _send_premium_menu(client: Client, message: Message, config: Config, d
     if is_prem:
         lines.append(f"• <b>Valid Until:</b> {until_txt}")
     lines.extend([
-        f"• <b>Price:</b> <b>{config.premium_price_stars} ⭐ Stars</b> or <b>₹{config.premium_price_inr} / {config.premium_days} Days</b>\n",
+        "",
         "<b>Premium Benefits:</b>",
         "✅ 100% Ad-Free Streaming (no Rewarded / In-App ads)",
         "✅ Instant Play on every movie &amp; series",
         "✅ Priority access &amp; Premium badge on Profile",
+        "",
+        "<b>Available Plans:</b>",
     ])
 
+    rzp_on = pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config)
+    stars_on = pay_cfg.get("stars_enabled", True)
+    pp_on = pay_cfg.get("paypal_enabled", True) and is_paypal_configured(config)
+
     rows: list[list[InlineKeyboardButton]] = []
-    if pay_cfg.get("enabled", True):
-        if pay_cfg.get("stars_enabled", True):
-            rows.append([InlineKeyboardButton(f"⭐ Pay {config.premium_price_stars} Stars ({config.premium_days} Days)", callback_data="prem:stars")])
-        if pay_cfg.get("razorpay_enabled", True) and is_razorpay_configured(config):
-            rows.append([InlineKeyboardButton(f"💳 Pay ₹{config.premium_price_inr} (UPI / GPay / Card)", callback_data="prem:rzp")])
+    if pay_cfg.get("enabled", True) and plans:
+        for p in plans:
+            price_bits: list[str] = []
+            if rzp_on:
+                price_bits.append(f"₹{int(p['price_inr'])}")
+            if stars_on:
+                price_bits.append(f"{int(p['stars'])}⭐")
+            if pp_on:
+                price_bits.append(f"${format_usd(p['price_usd'])}")
+            summary = " | ".join(price_bits) if price_bits else f"₹{int(p['price_inr'])}"
+            lines.append(f"• <b>{html.escape(p['label'])} ({int(p['days'])}d):</b> {summary}")
+            rows.append([InlineKeyboardButton(
+                f"👑 {p['label']} — {summary}",
+                callback_data=f"prem:plan:{p['plan_id']}",
+            )])
+        lines.append("\n👇 <i>Select a plan below to pay via UPI / Stars / PayPal:</i>")
     else:
         lines.append("\n⚠️ <i>Payments are temporarily paused by admin.</i>")
 
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(rows) if rows else None
+    if edit_message:
+        try:
+            await message.edit_text(text, reply_markup=kb, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+            return
+        except RPCError:
+            pass
     await message.reply_text(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(rows) if rows else None,
+        text,
+        reply_markup=kb,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )

@@ -69,7 +69,7 @@ async def run() -> None:
     public_commands = [
         BotCommand("start", "Start bot & open StreamFlix"),
         BotCommand("search", "Search movies & web series"),
-        BotCommand("premium", "Go Ad-Free (69 Stars / ₹99)"),
+        BotCommand("premium", "Go Ad-Free (1m / 3m / 6m Plans)"),
         BotCommand("help", "How to use this bot"),
     ]
     admin_commands = public_commands + [
@@ -79,6 +79,8 @@ async def run() -> None:
         BotCommand("embed", "Check active embed URL status"),
         BotCommand("setembed", "Update embed base URL live"),
         BotCommand("setforce", "Update force-sub channel live"),
+        BotCommand("setadtimer", "Player ad timer: /setadtimer <1st_min> <repeat_min>"),
+        BotCommand("setplan", "Customize plan: /setplan <1m|3m|6m> <inr> <stars> <usd>"),
         BotCommand("grantprem", "Grant premium: /grantprem <id> [days]"),
         BotCommand("revokeprem", "Revoke premium: /revokeprem <id>"),
     ]

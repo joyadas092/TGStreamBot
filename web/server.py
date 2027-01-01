@@ -12,7 +12,7 @@ from core.ads_config import get_monetag_config
 from core.database import Database
 from core.embed_monitor import check_embed_available
 from core.force_sub import _bot_api_check_member, _chat_ref_for, get_fsub_config, get_targets
-from core.premium import get_payment_config
+from core.premium import format_usd, get_payment_config, get_premium_plans, is_paypal_configured, is_razorpay_configured
 from core.tmdb import MOVIE_GENRES, TV_GENRES, TMDBClient
 
 logger = logging.getLogger(__name__)
@@ -29,16 +29,32 @@ def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None)
     async def handle_config(request: web.Request) -> web.Response:
         monetag = await get_monetag_config(db, config)
         pay_cfg = await get_payment_config(db)
+        plans = await get_premium_plans(db, config, enabled_only=True)
+        starter = plans[0] if plans else {
+            "price_inr": config.premium_price_inr,
+            "stars": config.premium_price_stars,
+            "price_usd": config.premium_price_usd,
+            "days": config.premium_days,
+        }
+        paypal_on = bool(pay_cfg.get("paypal_enabled", True)) and is_paypal_configured(config)
+        rzp_on = bool(pay_cfg.get("razorpay_enabled", True)) and is_razorpay_configured(config)
+        stars_on = bool(pay_cfg.get("stars_enabled", True))
         return web.json_response({
             "brand": config.app_brand_name,
             "embed_base_url": tmdb.embed_base_url,
             "bot_username": request.app.get("bot_username") or "",
             "monetag": monetag,
             "premium": {
-                "enabled": bool(pay_cfg.get("enabled", True)),
-                "price_inr": config.premium_price_inr,
-                "price_stars": config.premium_price_stars,
-                "days": config.premium_days,
+                "enabled": bool(pay_cfg.get("enabled", True)) and bool(plans),
+                "price_inr": int(starter["price_inr"]),
+                "price_stars": int(starter["stars"]),
+                "price_usd": float(starter["price_usd"]),
+                "price_usd_str": format_usd(starter["price_usd"]),
+                "days": int(starter["days"]),
+                "stars_enabled": stars_on,
+                "razorpay_enabled": rzp_on,
+                "paypal_enabled": paypal_on,
+                "plans": plans,
             },
             "movie_genres": [{"id": k, "name": v} for k, v in MOVIE_GENRES.items()],
             "tv_genres": [{"id": k, "name": v} for k, v in TV_GENRES.items()],

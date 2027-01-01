@@ -39,6 +39,11 @@
 
   let inAppInitialized = false;
   let pendingAdWatch = null;
+  let playerTimerId = null;
+  let playerAdRemainingSec = 0;
+  let playerAdInFlight = false;
+  let playerStreamActive = false;
+  let stageMode = "none"; // "none" | "fullscreen" | "rotated"
 
   function isUserPremium() {
     return Boolean(state.profile && state.profile.is_premium);
@@ -78,18 +83,15 @@
   }
 
   function initInAppInterstitial() {
-    // NEVER arm In-App interstitial if:
-    // - already initialized
-    // - user is Premium
-    // - user has unlocked a 6h/12h/24h ad-free window via Rewarded Interstitial
-    // - user is currently on the player screen or ad gate modal
+    // NEVER arm passive In-App interstitial if:
+    // - already initialized / user is Premium / Rewarded unlock active
+    // - Player-view active timer or Rewarded play gate is enabled (prevents double-ads)
+    // - user is currently on the player screen
     if (inAppInitialized || isUserPremium() || isRewardedUnlockActive()) return;
     if (state.currentRoute === "player") return;
     const m = state.config.monetag;
     if (!m || !m.enabled || !m.inapp_enabled) return;
-    // Prevent double-ads when Rewarded Interstitial is also enabled:
-    // if user hasn't unlocked yet, wait rather than stacking In-App on top of Play Now!
-    if (m.rewarded_enabled) return;
+    if (m.rewarded_enabled || m.player_timer_enabled !== false) return;
     const sdk = getMonetagSdkFunc();
     if (!sdk) return;
     try {
@@ -105,6 +107,138 @@
         },
       });
     } catch (_) {}
+  }
+
+  function formatAdCountdown(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(r).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function isPlayerTimerEligible() {
+    if (isUserPremium() || !playerStreamActive || state.currentRoute !== "player") return false;
+    const m = state.config.monetag;
+    if (!m || !m.enabled || m.player_timer_enabled === false) return false;
+    return Boolean(getMonetagSdkFunc());
+  }
+
+  function updatePlayerAdCountdownUi(customMsg = "") {
+    const topPill = $("playerAdCountdownPill");
+    const topTxt = $("playerAdCountdownText");
+    const fsPill = $("fsAdCountdownPill");
+    const fsTxt = $("fsAdCountdownText");
+    const eligible = isPlayerTimerEligible();
+    if (!eligible) {
+      if (topPill) topPill.classList.add("hidden");
+      if (fsPill) fsPill.classList.add("hidden");
+      return;
+    }
+    const label = customMsg || (
+      document.visibilityState !== "visible"
+        ? `Paused • Next ad ${formatAdCountdown(playerAdRemainingSec)}`
+        : `Next ad in ${formatAdCountdown(playerAdRemainingSec)}`
+    );
+    if (topTxt) topTxt.textContent = label;
+    if (topPill) topPill.classList.remove("hidden");
+    if (fsTxt) fsTxt.textContent = label;
+    if (fsPill) {
+      const inStage = stageMode !== "none" || Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      fsPill.classList.toggle("hidden", !inStage);
+    }
+  }
+
+  function stopPlayerAdTimer() {
+    if (playerTimerId !== null) {
+      clearInterval(playerTimerId);
+      playerTimerId = null;
+    }
+    playerStreamActive = false;
+    playerAdInFlight = false;
+    playerAdRemainingSec = 0;
+    updatePlayerAdCountdownUi();
+  }
+
+  function triggerPlayerMidrollAd() {
+    const sdk = getMonetagSdkFunc();
+    if (!sdk || playerAdInFlight) return;
+    playerAdInFlight = true;
+    updatePlayerAdCountdownUi("Loading ad...");
+
+    // Ensure native container fullscreen doesn't mask body-level Monetag overlay
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+    if (fsEl) {
+      const wasPortrait = window.innerHeight > window.innerWidth;
+      try {
+        if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } catch (_) {}
+      if (typeof window.__streamStageMode === "function") {
+        window.__streamStageMode(wasPortrait ? "rotated" : "fullscreen", false);
+      }
+    }
+
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      playerAdInFlight = false;
+      if (!isPlayerTimerEligible()) {
+        stopPlayerAdTimer();
+        return;
+      }
+      const m = state.config.monetag || {};
+      playerAdRemainingSec = Math.max(30, Number(m.player_repeat_ad_seconds || 900));
+      updatePlayerAdCountdownUi();
+    };
+    const safety = setTimeout(finish, 15000);
+    try {
+      Promise.resolve(sdk()).finally(() => {
+        clearTimeout(safety);
+        finish();
+      });
+    } catch (_) {
+      clearTimeout(safety);
+      finish();
+    }
+  }
+
+  function startPlayerAdTimer() {
+    stopPlayerAdTimer();
+    playerStreamActive = true;
+    if (!isPlayerTimerEligible()) {
+      playerStreamActive = false;
+      updatePlayerAdCountdownUi();
+      return;
+    }
+    const m = state.config.monetag || {};
+    playerAdRemainingSec = Math.max(15, Number(m.player_first_ad_seconds || 300));
+    updatePlayerAdCountdownUi();
+
+    playerTimerId = setInterval(() => {
+      if (!isPlayerTimerEligible()) {
+        if (state.currentRoute !== "player") stopPlayerAdTimer();
+        else updatePlayerAdCountdownUi();
+        return;
+      }
+      if (playerAdInFlight || document.visibilityState !== "visible") {
+        updatePlayerAdCountdownUi();
+        return;
+      }
+      const adModalOpen = !$("adGateModal").classList.contains("hidden");
+      const fsubOpen = !$("fsubModal").classList.contains("hidden");
+      if (adModalOpen || fsubOpen) return;
+
+      playerAdRemainingSec = Math.max(0, playerAdRemainingSec - 1);
+      if (playerAdRemainingSec <= 0) {
+        triggerPlayerMidrollAd();
+      } else {
+        updatePlayerAdCountdownUi();
+      }
+    }, 1000);
   }
 
   function openPremiumCheckout() {
@@ -204,6 +338,7 @@
       if (res.ok) {
         state.profile = res.profile || null;
         state.serverHistory = Array.isArray(res.history) ? res.history : [];
+        if (isUserPremium()) stopPlayerAdTimer();
       }
     } catch (_) {}
   }
@@ -272,8 +407,9 @@
     $("statPlan").textContent = isPremium ? "Premium" : "Free";
     const upgBtn = $("profileUpgradeBtn");
     if (upgBtn) {
-      const premCfg = state.config.premium || { enabled: true, price_inr: 99, price_stars: 69 };
-      upgBtn.textContent = `👑 Go Premium (${premCfg.price_stars}★ / ₹${premCfg.price_inr})`;
+      const premCfg = state.config.premium || { enabled: true, price_inr: 99, price_stars: 69, price_usd_str: "2" };
+      const usdPart = premCfg.paypal_enabled ? ` / $${premCfg.price_usd_str || premCfg.price_usd || 2}` : "";
+      upgBtn.textContent = `👑 Go Premium (${premCfg.price_stars}★ / ₹${premCfg.price_inr}${usdPart})`;
       upgBtn.classList.toggle("hidden", isPremium || premCfg.enabled === false);
     }
 
@@ -628,18 +764,20 @@
     if (!skipAdGate && shouldShowRewardedAd()) {
       const m = state.config.monetag || {};
       const mode = m.rewarded_mode || "every";
-      const premCfg = state.config.premium || { price_inr: 99, price_stars: 69 };
+      const premCfg = state.config.premium || { price_inr: 99, price_stars: 69, price_usd_str: "2" };
+      const usdPart = premCfg.paypal_enabled ? ` / $${premCfg.price_usd_str || premCfg.price_usd || 2}` : "";
       $("adGateTitle").textContent = mode === "every" ? "Watch Short Ad to Play" : `Unlock ${mode.toUpperCase()} Ad-Free`;
       $("adGateMsg").textContent =
         mode === "every"
           ? "Watch 1 short ad to start streaming this title — or upgrade to Premium for zero ads!"
-          : `Watch 1 short ad to unlock ${mode} of ad-free streaming — or upgrade to Premium for 30 days!`;
-      $("adUpgradeBtn").textContent = `👑 Go Ad-Free (${premCfg.price_stars}★ / ₹${premCfg.price_inr})`;
+          : `Watch 1 short ad to unlock ${mode} of ad-free streaming — or upgrade to Premium for 1/3/6 months!`;
+      $("adUpgradeBtn").textContent = `👑 Go Ad-Free (${premCfg.price_stars}★ / ₹${premCfg.price_inr}${usdPart})`;
       pendingAdWatch = { mediaType, id };
       $("adGateModal").classList.remove("hidden");
       return;
     }
 
+    stopPlayerAdTimer();
     setActiveView("player");
     $("playerTitle").textContent = "Loading...";
     $("playerMeta").innerHTML = "";
@@ -675,12 +813,15 @@
         } catch (_) {}
         if (available) {
           $("playerFrameContainer").innerHTML = renderVegaplayEmbed(d.imdb_id);
+          startPlayerAdTimer();
         } else {
+          stopPlayerAdTimer();
           $("playerFrameContainer").classList.add("hidden");
           $("playerError").classList.remove("hidden");
           $("playerErrorMsg").textContent = "This movie/series is not available on the stream server yet. You can watch the trailer below!";
         }
       } else {
+        stopPlayerAdTimer();
         $("playerFrameContainer").classList.add("hidden");
         $("playerError").classList.remove("hidden");
       }
@@ -751,7 +892,11 @@
       openPlayer(watchMatch[1].toLowerCase(), watchMatch[2]);
       return;
     }
-    // Clear iframe when leaving player
+    // Clear iframe and player ad timer when leaving player
+    stopPlayerAdTimer();
+    if (typeof window.__streamStageMode === "function") {
+      window.__streamStageMode("none");
+    }
     $("playerFrameContainer").innerHTML = "";
     document.title = `${state.config.brand} — Watch Movies & Series`;
 
@@ -852,78 +997,164 @@
     $("trailerBackdrop").addEventListener("click", closeTrailer);
     $("trailerCloseBtn").addEventListener("click", closeTrailer);
 
-    // Player controls
+    // Player controls (Auto Landscape Rotate on Mobile + Fullscreen)
     $("playerBackBtn").addEventListener("click", () => {
+      stopPlayerAdTimer();
+      setStageMode("none");
       if (history.length > 1) history.back();
       else navigate("/");
     });
-    const setPseudoFs = (active) => {
+
+    const isMobileDevice = () =>
+      window.matchMedia("(pointer: coarse)").matches ||
+      /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent);
+
+    const setStageMode = (mode = "none", controlTgFs = true) => {
       const container = $("playerFrameContainer");
       const exitBtn = $("exitPseudoFsBtn");
-      const btn = $("playerFullscreenBtn");
+      const fsBtn = $("playerFullscreenBtn");
+      const rotBtn = $("playerRotateBtn");
+      stageMode = mode;
       if (!container) return;
-      container.classList.toggle("pseudo-fullscreen", active);
+
+      const active = mode !== "none";
+      container.classList.toggle("pseudo-fullscreen", mode === "fullscreen");
+      container.classList.toggle("pseudo-rotated", mode === "rotated");
       document.body.classList.toggle("fs-locked", active);
-      if (exitBtn) exitBtn.classList.toggle("hidden", !active);
-      if (btn) btn.textContent = active ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
-      if (tg) {
+      if (exitBtn) {
+        exitBtn.classList.toggle("hidden", !active);
+        exitBtn.textContent = mode === "rotated" ? "✕ Exit Landscape" : "✕ Exit Fullscreen";
+      }
+      if (fsBtn) fsBtn.textContent = active ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+      if (rotBtn) {
+        rotBtn.classList.toggle("active-pill", mode === "rotated");
+        rotBtn.textContent = mode === "rotated" ? "⟳ Portrait" : "⟳ Rotate";
+      }
+      if (!active && screen.orientation && typeof screen.orientation.unlock === "function") {
+        try { screen.orientation.unlock(); } catch (_) {}
+      }
+      if (controlTgFs && tg) {
         try {
           if (active && typeof tg.requestFullscreen === "function") tg.requestFullscreen();
           else if (!active && typeof tg.exitFullscreen === "function") tg.exitFullscreen();
         } catch (_) {}
       }
+      updatePlayerAdCountdownUi();
+    };
+    window.__streamStageMode = setStageMode;
+
+    const exitAllFullscreen = async () => {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+      if (fsEl) {
+        try {
+          if (document.exitFullscreen) await document.exitFullscreen();
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+          else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
+        } catch (_) {}
+      }
+      setStageMode("none");
+    };
+
+    const enterMobileLandscape = async () => {
+      const container = $("playerFrameContainer");
+      if (!container) return;
+      const reqFs = container.requestFullscreen || container.webkitRequestFullscreen || container.mozRequestFullScreen;
+      let lockedHardware = false;
+      if (typeof reqFs === "function" && screen.orientation && typeof screen.orientation.lock === "function") {
+        try {
+          await reqFs.call(container);
+          await screen.orientation.lock("landscape");
+          lockedHardware = window.innerWidth > window.innerHeight;
+        } catch (_) {
+          lockedHardware = false;
+        }
+      }
+      if (lockedHardware) {
+        stageMode = "fullscreen";
+        $("playerFullscreenBtn").textContent = "🡼 Exit Fullscreen";
+        $("playerRotateBtn").classList.add("active-pill");
+        updatePlayerAdCountdownUi();
+        return;
+      }
+      // Fallback: CSS 90deg rotate works inside Telegram WebView & when phone Auto-Rotate is OFF!
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+      if (fsEl) {
+        try {
+          if (document.exitFullscreen) await document.exitFullscreen();
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        } catch (_) {}
+      }
+      setStageMode("rotated");
     };
 
     const toggleFullscreen = async () => {
       const container = $("playerFrameContainer");
       if (!container) return;
       const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
-      const isPseudo = container.classList.contains("pseudo-fullscreen");
-
-      if (fsEl || isPseudo) {
-        if (fsEl) {
-          try {
-            if (document.exitFullscreen) await document.exitFullscreen();
-            else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
-            else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
-          } catch (_) {}
-        }
-        setPseudoFs(false);
+      if (fsEl || stageMode !== "none") {
+        await exitAllFullscreen();
         return;
       }
-
-      // Try native browser Fullscreen API first; fallback to true 100vw x 100vh CSS fullscreen
+      // On portrait mobile phones, Fullscreen automatically rotates into Landscape!
+      if (isMobileDevice() && window.innerHeight > window.innerWidth) {
+        await enterMobileLandscape();
+        return;
+      }
       const reqFs = container.requestFullscreen || container.webkitRequestFullscreen || container.mozRequestFullScreen;
       if (reqFs) {
         try {
           await reqFs.call(container);
           $("playerFullscreenBtn").textContent = "🡼 Exit Fullscreen";
+          updatePlayerAdCountdownUi();
           return;
-        } catch (_) {
-          // Blocked by Telegram WebView / browser policy -> use CSS fullscreen!
-        }
+        } catch (_) {}
       }
-      setPseudoFs(true);
+      setStageMode("fullscreen");
+    };
+
+    const toggleRotate = async () => {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement;
+      if (stageMode === "rotated" || (fsEl && isMobileDevice())) {
+        await exitAllFullscreen();
+        return;
+      }
+      if (window.innerHeight > window.innerWidth) {
+        await enterMobileLandscape();
+      } else {
+        await toggleFullscreen();
+      }
     };
 
     $("playerFullscreenBtn").addEventListener("click", toggleFullscreen);
-    $("exitPseudoFsBtn").addEventListener("click", () => toggleFullscreen());
+    $("playerRotateBtn").addEventListener("click", toggleRotate);
+    $("exitPseudoFsBtn").addEventListener("click", exitAllFullscreen);
+
+    window.addEventListener("resize", () => {
+      if (stageMode === "rotated" && window.innerWidth > window.innerHeight) {
+        setStageMode("fullscreen", false);
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (state.currentRoute === "player") {
+        updatePlayerAdCountdownUi();
+      }
+    });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        const container = $("playerFrameContainer");
-        if (container && container.classList.contains("pseudo-fullscreen")) {
-          setPseudoFs(false);
-        }
+      if (e.key === "Escape" && stageMode !== "none") {
+        setStageMode("none");
       }
     });
 
     document.addEventListener("fullscreenchange", () => {
       const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
-      const container = $("playerFrameContainer");
-      const isPseudo = container && container.classList.contains("pseudo-fullscreen");
       const btn = $("playerFullscreenBtn");
-      if (btn) btn.textContent = isFs || isPseudo ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+      if (btn) btn.textContent = (isFs || stageMode !== "none") ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
+      if (!isFs && stageMode === "fullscreen") {
+        stageMode = "none";
+      }
+      updatePlayerAdCountdownUi();
     });
 
     $("playerTrailerBtn").addEventListener("click", () => {

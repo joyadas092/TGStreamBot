@@ -379,3 +379,57 @@ class Database:
             return False
         rec.update({"status": "paid", "payment_id": payment_id, "paid_at": now})
         return True
+
+    async def cancel_payment_record(self, pay_ref: str) -> bool:
+        if self._db is not None:
+            try:
+                res = await self._db.payments.update_one(
+                    {"pay_ref": pay_ref, "status": "pending"},
+                    {"$set": {"status": "cancelled", "cancelled_at": time.time()}},
+                )
+                if res.modified_count > 0:
+                    if pay_ref in self._payments_mem:
+                        self._payments_mem[pay_ref]["status"] = "cancelled"
+                    return True
+                return False
+            except Exception as exc:
+                logger.warning("cancel_payment_record error: %s", exc)
+                return False
+        rec = self._payments_mem.get(pay_ref)
+        if not rec or rec.get("status") != "pending":
+            return False
+        rec["status"] = "cancelled"
+        return True
+
+    async def update_payment_metadata(self, pay_ref: str, updates: dict[str, Any]) -> None:
+        if not updates:
+            return
+        rec = self._payments_mem.get(pay_ref)
+        if rec is not None:
+            meta = dict(rec.get("metadata") or {})
+            meta.update(updates)
+            rec["metadata"] = meta
+        if self._db is not None:
+            try:
+                set_fields = {f"metadata.{k}": v for k, v in updates.items()}
+                await self._db.payments.update_one({"pay_ref": pay_ref}, {"$set": set_fields})
+            except Exception as exc:
+                logger.debug("update_payment_metadata error: %s", exc)
+
+    async def is_payment_id_already_fulfilled(self, payment_id: str, exclude_pay_ref: str = "") -> bool:
+        if not payment_id:
+            return False
+        for ref, doc in self._payments_mem.items():
+            if ref != exclude_pay_ref and doc.get("status") == "paid" and doc.get("payment_id") == payment_id:
+                return True
+        if self._db is not None:
+            try:
+                doc = await self._db.payments.find_one({
+                    "payment_id": payment_id,
+                    "status": "paid",
+                    "pay_ref": {"$ne": exclude_pay_ref},
+                })
+                return bool(doc)
+            except Exception as exc:
+                logger.debug("is_payment_id_already_fulfilled error: %s", exc)
+        return False

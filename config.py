@@ -28,6 +28,13 @@ def _parse_int(raw: str | None, default: int) -> int:
         return default
 
 
+def _parse_float(raw: str | None, default: float) -> float:
+    try:
+        return float(str(raw).strip()) if raw is not None and str(raw).strip() else default
+    except ValueError:
+        return default
+
+
 def _parse_id_set(raw: str) -> frozenset[int]:
     ids: set[int] = set()
     for part in raw.replace(",", " ").split():
@@ -76,8 +83,13 @@ class Config:
     premium_days: int = 30
     premium_price_inr: int = 99
     premium_price_stars: int = 69
+    premium_price_usd: float = 2.0
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
+    paypal_client_id: str = ""
+    paypal_client_secret: str = ""
+    paypal_mode: str = "live"
+    support_username: str = ""
 
     @property
     def is_https_webapp(self) -> bool:
@@ -159,6 +171,11 @@ def load_config() -> Config:
         premium_days=max(1, _parse_int(os.getenv("PREMIUM_DAYS"), 30)),
         premium_price_inr=max(1, _parse_int(os.getenv("PREMIUM_PRICE_INR"), 99)),
         premium_price_stars=max(1, _parse_int(os.getenv("PREMIUM_PRICE_STARS"), 69)),
+        premium_price_usd=max(0.5, _parse_float(os.getenv("PREMIUM_PRICE_USD"), 2.0)),
         razorpay_key_id=os.getenv("RAZORPAY_KEY_ID", "").strip(),
         razorpay_key_secret=os.getenv("RAZORPAY_KEY_SECRET", "").strip(),
+        paypal_client_id=os.getenv("PAYPAL_CLIENT_ID", "").strip(),
+        paypal_client_secret=os.getenv("PAYPAL_CLIENT_SECRET", "").strip(),
+        paypal_mode=(os.getenv("PAYPAL_MODE", "live").strip().lower() or "live"),
+        support_username=os.getenv("SUPPORT_USERNAME", "").strip().lstrip("@"),
     )
