@@ -31,6 +31,8 @@ from pyrogram.types import (
     ChatJoinRequest,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQueryResultArticle,
+    InputTextMessageContent,
     Message,
     WebAppInfo,
 )
@@ -603,13 +605,16 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         kb = InlineKeyboardMarkup(rows)
 
         name = html.escape(user.first_name) if user and user.first_name else "Friend"
+        inline_hint = f"@{bot_username} leo" if bot_username else "@bot leo"
         text = (
             f"🎬 <b>Welcome to {html.escape(config.app_brand_name)}, {name}!</b>\n\n"
             "Just send any movie or web series name here or in your group, "
             "and I'll give you an Rating , Reviews and Stream options 🍿.\n\n"
+            f"🔎 <b>Inline Mode:</b> Type <code>{inline_hint}</code> in any chat to share movies instantly!\n\n"
             "<b>Commands:</b>\n"
             "• <code>/search &lt;name&gt;</code> — Search movies &amp; series\n"
             "• <code>/premium</code> — Go Ad-Free\n"
+            "• <code>/status</code> — Check your plan\n"
             "• <code>/help</code> — How to use"
         )
         pic = random.choice(_START_PICS)
@@ -628,14 +633,18 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     # ------------------------------------------------------------------
     @app.on_message(filters.command("help"))
     async def cmd_help(client: Client, message: Message) -> None:
+        bot_username = getattr(client, "me", None).username if getattr(client, "me", None) else ""
+        inline_hint = f"@{bot_username} leo" if bot_username else "@bot leo"
         text = (
             f"❓ <b>How to use {html.escape(config.app_brand_name)}</b>\n\n"
             "1️⃣ Type any movie or TV series name in PM or in a group.\n"
             "2️⃣ Pick the exact title (with year &amp; language tag like <code>[TA]</code>, <code>[HI]</code>, <code>[EN]</code>).\n"
             "3️⃣ Tap <b>▶️ Watch Now</b> to stream, <b>📝 Reviews</b> for viewer reviews, or <b>🎞 Trailer</b>!\n\n"
+            f"🔎 <b>Inline Search (Any Chat):</b>\n"
+            f"Type <code>{inline_hint}</code> in any chat or group to search &amp; share movie cards directly!\n\n"
             "<b>Tips:</b>\n"
             "• Add me to your movie group so everyone can search instantly.\n"
-            "• Inside the Web App you can search, browse by genre, and save to My List!"
+            "• Inside the Web App you can search, filter by language, and save to My List!"
         )
         await message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -1656,7 +1665,12 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         elif action == "bc_help":
             await query.answer()
             await query.message.reply_text(
-                "📣 <b>How to Broadcast:</b>\nSend any text/photo/video to the bot, then <b>reply</b> to that message with <code>/broadcast</code>.",
+                "📣 <b>How to Broadcast:</b>\n"
+                "Send any text/photo/video to the bot, then <b>reply</b> to that message with:\n"
+                "• <code>/broadcast</code> — No buttons\n"
+                "• <code>/broadcast app</code> — Adds <b>🍿 Open App</b> button\n"
+                "• <code>/broadcast premium</code> — Adds <b>👑 Go Premium</b> button\n"
+                "• <code>/broadcast both</code> — Adds both buttons",
                 parse_mode=ParseMode.HTML,
             )
 
@@ -1684,27 +1698,96 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
         if not user or user.id not in config.admins:
             return
         if not message.reply_to_message:
-            await message.reply_text("Reply to a message with <code>/broadcast</code> to send it to all users.", parse_mode=ParseMode.HTML)
+            await message.reply_text(
+                "Reply to a message with:\n"
+                "• <code>/broadcast</code> — Plain copy\n"
+                "• <code>/broadcast app</code> — With <b>🍿 Open App</b> button\n"
+                "• <code>/broadcast premium</code> — With <b>👑 Go Premium</b> button\n"
+                "• <code>/broadcast both</code> — With both buttons",
+                parse_mode=ParseMode.HTML,
+            )
             return
+
+        mode = (message.command[1].strip().lower() if message.command and len(message.command) > 1 else "")
+        bot_username = getattr(client, "me", None).username if getattr(client, "me", None) else ""
+        btn_rows: list[list[InlineKeyboardButton]] = []
+        if mode in ("app", "both") and config.web_app_url:
+            btn_rows.append([
+                _make_watch_button(
+                    config,
+                    label=f"🍿 Open {config.app_brand_name}",
+                    url=config.web_app_url,
+                    is_private=True,
+                    bot_username=bot_username,
+                )
+            ])
+        if mode in ("premium", "both"):
+            btn_rows.append([
+                InlineKeyboardButton("👑 Go Premium (Ad-Free)", callback_data="prem:open")
+            ])
+        reply_markup = InlineKeyboardMarkup(btn_rows) if btn_rows else None
+
         user_ids = await db.get_all_user_ids()
-        status_msg = await message.reply_text(f"📣 Broadcasting to {len(user_ids)} users...")
+        total = len(user_ids)
+        if total == 0:
+            await message.reply_text("⚠️ No users found to broadcast to.")
+            return
+
+        def _progress_bar(done: int) -> str:
+            pct = (done / total) * 100
+            filled = int(round(pct / 10))
+            return "█" * filled + "░" * (10 - filled) + f" {pct:.0f}%"
+
+        start_ts = time.time()
+        status_msg = await message.reply_text(
+            f"📣 <b>Broadcasting...</b>\n"
+            f"[{_progress_bar(0)}] (0/{total})\n"
+            f"• Sent: 0 • Failed: 0",
+            parse_mode=ParseMode.HTML,
+        )
         sent = 0
         failed = 0
-        for uid in user_ids:
+        for idx, uid in enumerate(user_ids, start=1):
             try:
-                await message.reply_to_message.copy(uid)
+                await message.reply_to_message.copy(uid, reply_markup=reply_markup)
                 sent += 1
                 await asyncio.sleep(0.05)
             except FloodWait as fw:
                 await asyncio.sleep(float(getattr(fw, "value", 1)))
                 try:
-                    await message.reply_to_message.copy(uid)
+                    await message.reply_to_message.copy(uid, reply_markup=reply_markup)
                     sent += 1
                 except Exception:
                     failed += 1
             except Exception:
                 failed += 1
-        await status_msg.edit_text(f"✅ Broadcast complete!\n• Sent: {sent}\n• Failed: {failed}")
+
+            if idx % 20 == 0 or idx == total:
+                elapsed = max(0.1, time.time() - start_ts)
+                try:
+                    await status_msg.edit_text(
+                        f"📣 <b>Broadcasting...</b>\n"
+                        f"[{_progress_bar(idx)}] ({idx}/{total})\n"
+                        f"• ✅ Sent: {sent} • ❌ Failed: {failed} • ⏱ {elapsed:.1f}s",
+                        parse_mode=ParseMode.HTML,
+                    )
+                except RPCError:
+                    pass
+
+        elapsed = max(0.1, time.time() - start_ts)
+        btn_label = {"app": "Open App", "premium": "Go Premium", "both": "App + Premium"}.get(mode, "None")
+        try:
+            await status_msg.edit_text(
+                f"✅ <b>Broadcast Complete!</b>\n\n"
+                f"• Total Users: <b>{total}</b>\n"
+                f"• ✅ Sent: <b>{sent}</b>\n"
+                f"• ❌ Failed: <b>{failed}</b>\n"
+                f"• 🔘 Buttons: {btn_label}\n"
+                f"• ⏱ Time: {elapsed:.1f}s",
+                parse_mode=ParseMode.HTML,
+            )
+        except RPCError:
+            pass
 
     @app.on_message(filters.command("embed"))
     async def cmd_embed(client: Client, message: Message) -> None:
@@ -1872,6 +1955,76 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
             content = html.escape(str(r.get("content") or ""))
             lines.append(f"👤 <b>{author}</b>{r_badge}\n<i>{content}</i>\n")
         await query.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML, quote=True)
+
+    # ------------------------------------------------------------------
+    # Inline Mode (@bot <movie name>)
+    # ------------------------------------------------------------------
+    @app.on_inline_query()
+    async def on_inline_search(client: Client, inline_query) -> None:
+        query_text = (getattr(inline_query, "query", "") or "").strip()
+        bot_username = getattr(client, "me", None).username if getattr(client, "me", None) else ""
+        if len(query_text) < 2:
+            items = await tmdb.get_trending("all", "day")
+            items = items[:10]
+        else:
+            data = await tmdb.search_multi(query_text, page=1)
+            items = (data.get("results") or [])[:12]
+
+        articles: list[InlineQueryResultArticle] = []
+        for item in items:
+            m_type = item.get("media_type", "movie")
+            tmdb_id = item.get("id")
+            if not tmdb_id:
+                continue
+            title = str(item.get("title") or "Untitled")
+            year = item.get("year") or ""
+            lang = str(item.get("language_code") or "").upper()
+            rating = item.get("rating") or 0
+            kind_lbl = "TV Series" if m_type == "tv" else "Movie"
+            display_title = f"{title} ({year})" if year else title
+            desc_parts = [kind_lbl]
+            if lang:
+                desc_parts.append(lang)
+            if rating:
+                desc_parts.append(f"⭐ {rating}/10")
+            overview = str(item.get("overview") or "").strip()
+            short_ov = (overview[:220].rstrip() + "...") if len(overview) > 220 else overview
+
+            msg_lines = [
+                f"🎬 <b>{html.escape(display_title)}</b>",
+                " • ".join(desc_parts),
+            ]
+            if short_ov:
+                msg_lines.append(f"\n<i>{html.escape(short_ov)}</i>")
+            msg_lines.append(f"\n▶️ <i>Stream on {html.escape(config.app_brand_name)}!</i>")
+
+            btn_rows: list[list[InlineKeyboardButton]] = []
+            if bot_username:
+                btn_rows.append([
+                    InlineKeyboardButton(
+                        "🎬 Get Stream in Bot PM",
+                        url=f"https://t.me/{bot_username}?start=watch_{m_type}_{tmdb_id}",
+                    )
+                ])
+            thumb = item.get("poster") or item.get("backdrop") or None
+            articles.append(
+                InlineQueryResultArticle(
+                    id=f"{m_type}_{tmdb_id}",
+                    title=display_title,
+                    description=" • ".join(desc_parts),
+                    thumb_url=thumb,
+                    input_message_content=InputTextMessageContent(
+                        message_text="\n".join(msg_lines),
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    ),
+                    reply_markup=InlineKeyboardMarkup(btn_rows) if btn_rows else None,
+                )
+            )
+        try:
+            await inline_query.answer(results=articles, cache_time=60, is_personal=False)
+        except Exception as exc:
+            logger.debug("inline_query answer failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Plain text movie search (PM + Groups)

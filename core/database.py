@@ -433,3 +433,48 @@ class Database:
             except Exception as exc:
                 logger.debug("is_payment_id_already_fulfilled error: %s", exc)
         return False
+
+    async def get_expiring_premium_users(self, window_seconds: int = 86400) -> list[dict[str, Any]]:
+        """Return premium users expiring within `window_seconds` who haven't been reminded for this expiry timestamp."""
+        now = time.time()
+        upper = now + max(3600, int(window_seconds))
+        results: list[dict[str, Any]] = []
+        if self._db is not None:
+            try:
+                cursor = self._db.users.find(
+                    {
+                        "is_premium": True,
+                        "premium_until": {"$gt": now, "$lte": upper},
+                    },
+                    {"_id": 0},
+                )
+                async for doc in cursor:
+                    until_val = float(doc.get("premium_until") or 0)
+                    reminded_for = float(doc.get("expiry_reminded_for") or 0)
+                    if until_val > 0 and abs(reminded_for - until_val) > 60:
+                        results.append(doc)
+                return results
+            except Exception as exc:
+                logger.debug("get_expiring_premium_users error: %s", exc)
+        for doc in self._users_mem.values():
+            if not doc.get("is_premium"):
+                continue
+            until_val = float(doc.get("premium_until") or 0)
+            reminded_for = float(doc.get("expiry_reminded_for") or 0)
+            if now < until_val <= upper and abs(reminded_for - until_val) > 60:
+                results.append(doc)
+        return results
+
+    async def mark_expiry_reminded(self, user_id: int, premium_until: float) -> None:
+        uid = int(user_id)
+        until_val = float(premium_until or 0)
+        if uid in self._users_mem:
+            self._users_mem[uid]["expiry_reminded_for"] = until_val
+        if self._db is not None:
+            try:
+                await self._db.users.update_one(
+                    {"user_id": uid},
+                    {"$set": {"expiry_reminded_for": until_val}},
+                )
+            except Exception as exc:
+                logger.debug("mark_expiry_reminded error: %s", exc)

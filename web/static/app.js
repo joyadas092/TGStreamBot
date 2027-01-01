@@ -1191,6 +1191,25 @@
       if (state.activePlayerItem) openTrailer(state.activePlayerItem.trailer_key);
     });
     $("playerListBtn").addEventListener("click", () => toggleMyList(state.activePlayerItem));
+    const shareTgMovieBtn = $("playerShareTgBtn");
+    if (shareTgMovieBtn) {
+      shareTgMovieBtn.addEventListener("click", () => {
+        const item = state.activePlayerItem;
+        const bot = (state.config && state.config.bot_username) || "";
+        const brand = (state.config && state.config.brand) || "StreamFlix";
+        const title = item ? `${item.title}${item.year ? ` (${item.year})` : ""}` : brand;
+        const link =
+          item && bot
+            ? `https://t.me/${bot}?start=watch_${item.media_type}_${item.id}`
+            : location.href;
+        const text = `🎬 Watch ${title} on ${brand}! 🍿`;
+        const tgShare = `https://t.me/share/url?url=${encodeURIComponent(link)}&text=${encodeURIComponent(text)}`;
+        if (tg && tg.openTelegramLink) {
+          try { tg.openTelegramLink(tgShare); return; } catch (_) {}
+        }
+        window.open(tgShare, "_blank", "noopener");
+      });
+    }
     $("playerShareBtn").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(location.href);
@@ -1199,6 +1218,54 @@
         toast("Copy URL from address bar");
       }
     });
+
+    // Home Quick Filter Chips (All / Hindi / South / English / Web Series)
+    const homeFilterChips = $("homeFilterChips");
+    const homeFilterWrap = $("homeFilterWrap");
+    const homeFilterGrid = $("homeFilterGrid");
+    const homeFilterMoreBtn = $("homeFilterMoreBtn");
+    const rowsContainer = $("rowsContainer");
+    let activeHomeFilter = "all";
+    let homeFilterPage = 1;
+
+    const loadHomeFilter = async (key, append = false) => {
+      if (!homeFilterGrid || !homeFilterMoreBtn) return;
+      if (!append) homeFilterGrid.innerHTML = "";
+      try {
+        const data = await api(`/api/home-filter/${encodeURIComponent(key)}?page=${homeFilterPage}`);
+        (data.results || []).forEach((it) => homeFilterGrid.appendChild(createCard(it)));
+        homeFilterMoreBtn.classList.toggle("hidden", homeFilterPage >= (data.total_pages || 1));
+      } catch (_) {
+        toast("Failed to load filtered titles");
+      }
+    };
+
+    if (homeFilterChips && homeFilterWrap && rowsContainer) {
+      homeFilterChips.querySelectorAll(".chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const key = chip.dataset.filter || "all";
+          activeHomeFilter = key;
+          homeFilterPage = 1;
+          homeFilterChips.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+          chip.classList.add("active");
+          if (key === "all") {
+            homeFilterWrap.classList.add("hidden");
+            rowsContainer.classList.remove("hidden");
+          } else {
+            rowsContainer.classList.add("hidden");
+            homeFilterWrap.classList.remove("hidden");
+            loadHomeFilter(key, false);
+          }
+        });
+      });
+    }
+    if (homeFilterMoreBtn) {
+      homeFilterMoreBtn.addEventListener("click", () => {
+        if (activeHomeFilter === "all") return;
+        homeFilterPage += 1;
+        loadHomeFilter(activeHomeFilter, true);
+      });
+    }
 
     $("fsubVerifyBtn").addEventListener("click", async () => {
       const btn = $("fsubVerifyBtn");
@@ -1230,6 +1297,58 @@
     });
 
     $("profileUpgradeBtn").addEventListener("click", openPremiumCheckout);
+
+    const getAppShareData = () => {
+      const brand = (state.config && state.config.brand) || "StreamFlix";
+      const bot = (state.config && state.config.bot_username) || "";
+      const url = bot ? `https://t.me/${bot}` : location.origin;
+      const text = `🍿 Watch Movies & Web Series free on ${brand}! Just search & stream instantly.`;
+      return { brand, url, text };
+    };
+
+    const copyShareLink = async (url) => {
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("App link copied!");
+      } catch (_) {
+        toast(url);
+      }
+    };
+
+    const shareTgBtn = $("shareAppTgBtn");
+    if (shareTgBtn) {
+      shareTgBtn.addEventListener("click", () => {
+        const { url, text } = getAppShareData();
+        const tgShare = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(text)}`;
+        if (tg && tg.openTelegramLink) {
+          try { tg.openTelegramLink(tgShare); return; } catch (_) {}
+        }
+        window.open(tgShare, "_blank", "noopener");
+      });
+    }
+
+    const shareOtherBtn = $("shareAppOtherBtn");
+    if (shareOtherBtn) {
+      shareOtherBtn.addEventListener("click", async () => {
+        const { brand, url, text } = getAppShareData();
+        if (navigator.share) {
+          try {
+            await navigator.share({ title: brand, text, url });
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+          }
+        }
+        await copyShareLink(url);
+      });
+    }
+
+    const shareCopyBtn = $("shareAppCopyBtn");
+    if (shareCopyBtn) {
+      shareCopyBtn.addEventListener("click", () => {
+        copyShareLink(getAppShareData().url);
+      });
+    }
     $("adUpgradeBtn").addEventListener("click", () => {
       $("adGateModal").classList.add("hidden");
       openPremiumCheckout();

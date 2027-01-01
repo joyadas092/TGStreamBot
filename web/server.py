@@ -204,6 +204,15 @@ def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None)
         avail = await check_embed_available(tmdb.embed_base_url, imdb_id)
         return web.json_response({"available": avail, "imdb_id": imdb_id})
 
+    async def handle_home_filter(request: web.Request) -> web.Response:
+        key = request.match_info.get("filter_key", "").strip().lower()
+        try:
+            page = max(1, int(request.query.get("page") or "1"))
+        except ValueError:
+            page = 1
+        data = await tmdb.get_home_filter(key, page=page)
+        return web.json_response(data)
+
     async def handle_index(_: web.Request) -> web.FileResponse:
         return web.FileResponse(STATIC_DIR / "index.html")
 
@@ -211,6 +220,7 @@ def create_web_app(config: Config, tmdb: TMDBClient, db: Database | None = None)
     app.router.add_get("/health", handle_health)
     app.router.add_get("/api/config", handle_config)
     app.router.add_get("/api/home", handle_home)
+    app.router.add_get("/api/home-filter/{filter_key}", handle_home_filter)
     app.router.add_get("/api/search", handle_search)
     app.router.add_get("/api/details/{media_type}/{tmdb_id}", handle_details)
     app.router.add_get("/api/tv/{tmdb_id}/season/{season_number}", handle_season)

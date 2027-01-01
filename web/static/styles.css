@@ -514,11 +514,31 @@ body.fs-locked {
   font-size: 13px;
 }
 
+/* Home Quick Filter Chips */
+.home-filter-bar {
+  position: relative;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 14px clamp(14px, 4vw, 48px) 6px;
+  margin-top: -16px;
+}
+.home-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+.home-filter-bar .chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 /* Rows / Carousels */
 .rows-container {
   position: relative;
   z-index: 3;
-  margin-top: -26px;
+  margin-top: 10px;
   display: flex;
   flex-direction: column;
   gap: 28px;
@@ -1252,7 +1272,60 @@ body.fs-locked {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
-  margin-bottom: 26px;
+  margin-bottom: 18px;
+}
+
+.share-app-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 24px;
+}
+
+.share-app-info h3 {
+  font-size: 16px;
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+
+.share-app-info p {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.share-app-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.share-app-actions .btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 99px;
+  font-size: 12.5px;
+}
+
+@media (max-width: 767px) {
+  .share-app-card {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .share-app-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .share-app-actions #shareAppTgBtn {
+    grid-column: 1 / -1;
+  }
 }
 
 .stat-box {

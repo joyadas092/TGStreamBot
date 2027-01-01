@@ -8,12 +8,14 @@ import sys
 
 from aiohttp import web
 from pyrogram import Client, idle
-from pyrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
+from pyrogram.enums import ParseMode
+from pyrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.handlers import register_handlers
 from config import load_config
 from core.database import Database
 from core.embed_monitor import embed_monitor_loop
+from core.premium import format_expiry_ist
 from core.tmdb import TMDBClient
 from web.server import create_web_app
 
@@ -26,6 +28,46 @@ logging.getLogger("pyrogram").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 logger = logging.getLogger("StreamWebBot")
+
+
+async def premium_expiry_reminder_loop(bot: Client, config, db: Database) -> None:
+    """Send a 1-time renewal reminder to premium users expiring within 24 hours."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            expiring = await db.get_expiring_premium_users(window_seconds=86400)
+            for user_doc in expiring:
+                uid = user_doc.get("user_id")
+                until_ts = float(user_doc.get("premium_until") or 0)
+                if not uid or not until_ts:
+                    continue
+                until_txt = format_expiry_ist(until_ts)
+                kb = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("👑 Renew Premium (Ad-Free)", callback_data="prem:open")],
+                ])
+                try:
+                    await bot.send_message(
+                        chat_id=int(uid),
+                        text=(
+                            f"⏰ <b>Premium Expiring Soon!</b>\n\n"
+                            f"Your <b>{config.app_brand_name} Premium</b> plan expires on:\n"
+                            f"📅 <b>{until_txt}</b>\n\n"
+                            f"Renew now starting at <b>{config.premium_price_stars}⭐ Stars</b> or <b>₹{config.premium_price_inr}</b> to keep 100% ad-free streaming! 🍿"
+                        ),
+                        reply_markup=kb,
+                        parse_mode=ParseMode.HTML,
+                    )
+                    await db.mark_expiry_reminded(int(uid), until_ts)
+                    logger.info("Sent 24h premium expiry reminder to user %s", uid)
+                except Exception as exc:
+                    logger.debug("Expiry reminder send failed for %s: %s", uid, exc)
+                    await db.mark_expiry_reminded(int(uid), until_ts)
+                await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("premium_expiry_reminder_loop error: %s", exc)
+        await asyncio.sleep(3600)
 
 
 async def run() -> None:
@@ -104,16 +146,18 @@ async def run() -> None:
         )
 
     monitor_task = asyncio.create_task(embed_monitor_loop(bot, config, db, tmdb))
+    reminder_task = asyncio.create_task(premium_expiry_reminder_loop(bot, config, db))
 
     try:
         await idle()
     finally:
         logger.info("Shutting down StreamWebBot...")
-        monitor_task.cancel()
-        try:
-            await monitor_task
-        except asyncio.CancelledError:
-            pass
+        for t in (monitor_task, reminder_task):
+            t.cancel()
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
         try:
             await bot.stop()
         except Exception:

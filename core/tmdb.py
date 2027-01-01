@@ -611,5 +611,45 @@ class TMDBClient:
             "total_pages": int((data or {}).get("total_pages") or 0),
         }
 
+    async def get_home_filter(self, filter_key: str, page: int = 1) -> dict[str, Any]:
+        """Return filtered results for Home quick chips: hindi, south, english, series."""
+        key = (filter_key or "").strip().lower()
+        if key == "hindi":
+            data = await self._get(
+                "/discover/movie",
+                {"with_original_language": "hi", "sort_by": "popularity.desc", "page": page},
+                ttl=1800,
+            )
+            m_type = "movie"
+        elif key == "south":
+            data = await self._get(
+                "/discover/movie",
+                {"with_original_language": "ta|te|ml|kn", "sort_by": "popularity.desc", "page": page},
+                ttl=1800,
+            )
+            m_type = "movie"
+        elif key == "english":
+            data = await self._get(
+                "/discover/movie",
+                {"with_original_language": "en", "sort_by": "popularity.desc", "page": page},
+                ttl=1800,
+            )
+            m_type = "movie"
+        elif key in ("series", "tv"):
+            data = await self._get(
+                "/tv/popular",
+                {"page": page},
+                ttl=1800,
+            )
+            m_type = "tv"
+        else:
+            return {"results": [], "page": 1, "total_pages": 0}
+        raw = (data or {}).get("results") or []
+        return {
+            "results": [serialize_card(i, m_type) for i in raw if i.get("poster_path")],
+            "page": int((data or {}).get("page") or page),
+            "total_pages": int((data or {}).get("total_pages") or 0),
+        }
+
     def cache_stats(self) -> dict[str, int]:
         return self.cache.stats()
