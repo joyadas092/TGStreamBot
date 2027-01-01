@@ -1055,7 +1055,7 @@
       document.body.classList.toggle("fs-locked", active);
       if (exitBtn) {
         exitBtn.classList.toggle("hidden", !active);
-        exitBtn.textContent = mode === "rotated" ? "✕ Exit Landscape" : "✕ Exit Fullscreen";
+        exitBtn.textContent = mode === "rotated" ? "✕ Exit" : "✕ Exit Fullscreen";
       }
       if (fsBtn) fsBtn.textContent = active ? "🡼 Exit Fullscreen" : "⛶ Fullscreen";
       if (rotBtn) {
