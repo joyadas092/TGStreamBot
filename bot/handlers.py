@@ -2030,7 +2030,9 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     # Plain text movie search (PM + Groups)
     # ------------------------------------------------------------------
     @app.on_message(
-        filters.text
+        (filters.private | filters.group)
+        & filters.text
+        & ~filters.channel
         & ~filters.me
         & ~filters.bot
         & ~filters.command(["start", "help", "search", "premium", "status", "admin", "stats", "broadcast", "embed", "setembed", "setforce", "setadtimer", "setplan", "grantprem", "revokeprem"])
@@ -2038,11 +2040,19 @@ def register_handlers(app: Client, config: Config, db: Database, tmdb: TMDBClien
     async def on_text_search(client: Client, message: Message) -> None:
         if not message.text:
             return
-        # Double-guard: never reply to self, outgoing messages, or any other bot
+        # Only respond in Private Chats and Groups — never Channels or auto-forwarded channel posts
+        if message.chat.type not in (ChatType.PRIVATE, ChatType.GROUP, ChatType.SUPERGROUP):
+            return
+        if getattr(message, "is_automatic_forward", False):
+            return
+        # Double-guard: never reply to self, outgoing messages, anonymous channel posts, or any other bot
         if getattr(message, "outgoing", False):
             return
         sender = message.from_user
-        if sender:
+        if not sender:
+            if getattr(message, "sender_chat", None):
+                return
+        else:
             if getattr(sender, "is_self", False) or getattr(sender, "is_bot", False):
                 return
             bot_id = getattr(getattr(client, "me", None), "id", None)
